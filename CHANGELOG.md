@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.7
+
+- Support optional IPP checkout `returnUrl` values on checkout input and payment sessions, including HTTP(S) and custom application schemes. Preserve the original URL through merchant creation, HTTP 402 responses and authenticated reads; reject changes during session refresh. Validate URL syntax and length, reject malformed percent escapes and ambiguous HTTP hosts, and reject literal or percent-encoded session tokens, merchant credentials and Credit shared keys in return URLs. Return URLs remain metadata and are never requested by the SDK.
+- Add deterministic concurrent Broadcaster client regression coverage for out-of-order replies, client isolation, retry behavior and JSON-RPC request correlation.
+- Align all nine public crates, exact sibling dependencies, lockfile, current README examples and release tooling at 1.3.7. The private examples remain 0.1.0; protocol and C ABI versions, fee-lock/gas model identities and proving-resource pins are unchanged.
+
 ## 1.3.6
 
 - Recover frozen submitted intents before examples resume sends or export state, preserving public Credit revocations and refreshing signed relay quotes after proving. Bounded receipt windows retain durable recovery when chain confirmation is delayed.

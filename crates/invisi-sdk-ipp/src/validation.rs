@@ -160,17 +160,71 @@ fn network(v: &Value) -> Result<()> {
     uint(&Value::String(n.into()), 64, true)?;
     Ok(())
 }
+fn valid_percent_escapes(address: &str) -> bool {
+    let bytes = address.as_bytes();
+    bytes.iter().enumerate().all(|(i, &byte)| {
+        byte != b'%'
+            || bytes
+                .get(i + 1..i + 3)
+                .is_some_and(|escape| escape.iter().all(u8::is_ascii_hexdigit))
+    })
+}
+
+fn return_url(value: &Value) -> Result<()> {
+    let address = text(value)?;
+    require(
+        address.len() <= 2048
+            && !address
+                .chars()
+                .any(|c| c.is_whitespace() || matches!(c, '\\' | '\u{feff}'))
+            && valid_percent_escapes(address),
+    )?;
+    let (_, suffix) = address.split_once(':').ok_or(Error::InvalidMessage)?;
+    require(!suffix.is_empty())?;
+    let url = Url::parse(address).map_err(|_| Error::InvalidMessage)?;
+    if matches!(url.scheme(), "http" | "https") {
+        let authority = suffix
+            .strip_prefix("//")
+            .and_then(|rest| rest.split(['/', '?', '#']).next())
+            .filter(|authority| !authority.is_empty())
+            .ok_or(Error::InvalidMessage)?;
+        let host_port = authority.rsplit('@').next().ok_or(Error::InvalidMessage)?;
+        require(!host_port.contains('%') && url.has_host())?;
+        let host = host_port
+            .rsplit_once(':')
+            .filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit()))
+            .map_or(host_port, |(host, _)| host);
+        let host = host.strip_suffix('.').unwrap_or(host);
+        let last = host.rsplit('.').next().unwrap_or_default();
+        let numeric_tail = !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit())
+            || last
+                .strip_prefix("0x")
+                .or_else(|| last.strip_prefix("0X"))
+                .is_some_and(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()));
+        if numeric_tail {
+            require(matches!(url.host(), Some(url::Host::Ipv4(ip)) if host == ip.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn return_url_without_secret(address: Option<&str>, secret: &str) -> Result<()> {
+    let Some(address) = address else {
+        return Ok(());
+    };
+    require(!secret.is_empty() && !address.contains(secret))?;
+    let decoded: Vec<_> = percent_encoding::percent_decode_str(address).collect();
+    require(
+        !decoded
+            .windows(secret.len())
+            .any(|part| part == secret.as_bytes()),
+    )
+}
+
 pub fn api_url(s: &str, origin: Option<&str>) -> Result<Url> {
     text(&Value::String(s.into()))?;
     require(s.bytes().all(|b| (0x21..=0x7e).contains(&b)))?;
-    let b = s.as_bytes();
-    for i in 0..b.len() {
-        if b[i] == b'%' {
-            require(
-                i + 2 < b.len() && b[i + 1].is_ascii_hexdigit() && b[i + 2].is_ascii_hexdigit(),
-            )?;
-        }
-    }
+    require(valid_percent_escapes(s))?;
     require(
         percent_encoding::percent_decode_str(s)
             .decode_utf8()
@@ -327,13 +381,16 @@ pub fn parse_checkout_input(v: Value) -> Result<crate::CheckoutInput> {
     object(
         &v,
         &["ippVersion", "mode", "options", "expiresAt"],
-        &["description"],
+        &["description", "returnUrl"],
     )?;
     require(v["ippVersion"] == 1)?;
     options(&v["options"], mode(&v)?)?;
     timestamp(&v["expiresAt"])?;
     if let Some(s) = v.get("description") {
         text(s)?;
+    }
+    if let Some(address) = v.get("returnUrl") {
+        return_url(address)?;
     }
     Ok(crate::CheckoutInput(v))
 }
@@ -542,7 +599,7 @@ pub fn parse_payment_session(v: Value, origin: Option<&str>) -> Result<crate::Pa
             "evidenceStatus",
             "exceptionSummary",
         ],
-        &["description"],
+        &["description", "returnUrl"],
     )?;
     header(&v, "payment_session")?;
     let m = mode(&v)?;
@@ -552,6 +609,9 @@ pub fn parse_payment_session(v: Value, origin: Option<&str>) -> Result<crate::Pa
     text(&v["merchant"]["name"])?;
     if let Some(d) = v.get("description") {
         text(d)?;
+    }
+    if let Some(address) = v.get("returnUrl") {
+        return_url(address)?;
     }
     options(&v["options"], m)?;
     require(timestamp(&v["expiresAt"])? > timestamp(&v["createdAt"])?)?;

@@ -322,7 +322,7 @@ impl IppClient {
         check(url == session_url)?;
         let mut c = Self::with_transport(&url, &token, transport, timeout)?;
         let session = parse_payment_session(parse_json(&response.body)?, Some(&c.origin))?;
-        c.safe_session(&session)?;
+        c.safe_session(&session, None)?;
         c.request_url = session.0["links"]["request"]["href"]
             .as_str()
             .map(str::to_owned);
@@ -336,13 +336,14 @@ impl IppClient {
         }
         Ok(())
     }
-    fn safe_session(&self, s: &PaymentSession) -> Result<()> {
-        self.safe_url(
-            text(&s.0["links"]["confirm"]["href"])?,
-            self.request.as_ref(),
-        )?;
+    fn safe_session(&self, s: &PaymentSession, request: Option<&Request>) -> Result<()> {
+        self.safe_url(text(&s.0["links"]["confirm"]["href"])?, request)?;
         if let Some(url) = s.0["links"]["request"]["href"].as_str() {
-            self.safe_url(url, self.request.as_ref())?;
+            self.safe_url(url, request)?;
+        }
+        return_url_without_secret(s.return_url(), &self.token)?;
+        if let Some(secret) = request.and_then(|r| r.0["credit"]["creditSharedKey"].as_str()) {
+            return_url_without_secret(s.return_url(), secret)?;
         }
         Ok(())
     }
@@ -352,7 +353,7 @@ impl IppClient {
             .send(&self.url, &self.token, "GET", None, None, cancel, &[200])
             .await?;
         let s = parse_payment_session(value, Some(&self.origin))?;
-        self.safe_session(&s)?;
+        self.safe_session(&s, self.request.as_ref())?;
         if let Some(old) = &self.session {
             for k in [
                 "sessionId",
@@ -361,6 +362,7 @@ impl IppClient {
                 "expiresAt",
                 "merchant",
                 "description",
+                "returnUrl",
                 "options",
             ] {
                 check(old.0.get(k) == s.0.get(k))?;
@@ -398,10 +400,7 @@ impl IppClient {
             self.safe_url(url, Some(&r))?;
         }
         let session = self.session.as_ref().ok_or(Error::InvalidMessage)?;
-        self.safe_url(text(&session.0["links"]["confirm"]["href"])?, Some(&r))?;
-        if let Some(url) = session.0["links"]["request"]["href"].as_str() {
-            self.safe_url(url, Some(&r))?;
-        }
+        self.safe_session(session, Some(&r))?;
         assert_request_matches_session(&r, session)?;
         if !session.0["receipt"].is_null() {
             crate::validation::assert_receipt_matches_request(&session.0["receipt"], &r)?;
@@ -576,6 +575,10 @@ pub fn payment_required_response(
             && s.0["status"] != "succeeded"
             && s.0["status"] != "failed",
     )?;
+    if s.return_url().is_some() {
+        let (_, token) = parse_checkout_entry(c.checkout_url())?;
+        return_url_without_secret(s.return_url(), &token)?;
+    }
     Ok(HttpResponse {
         status: 402,
         headers: BTreeMap::from([
@@ -637,6 +640,7 @@ impl IppMerchantClient {
         cancel: Option<&Cancellation>,
     ) -> Result<Checkout> {
         parse_checkout_input(input.0.clone())?;
+        return_url_without_secret(input.return_url(), &self.token)?;
         let (value, _) = self
             .http
             .send(

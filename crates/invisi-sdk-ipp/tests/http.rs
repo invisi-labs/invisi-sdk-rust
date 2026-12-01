@@ -111,6 +111,187 @@ fn checkout_entry_roundtrips_and_402_is_no_store() {
     assert_eq!(response.status, 402);
     assert_eq!(response.headers["cache-control"], "no-store");
 }
+
+#[test]
+fn return_url_validation_matches_checkout_input_and_session() {
+    let max_length = format!("http://merchant.example/{}", "é".repeat(1012));
+    let mut input = fixture("input");
+    let mut session = fixture("session");
+    assert_eq!(
+        parse_checkout_input(input.clone()).unwrap().return_url(),
+        None
+    );
+    assert_eq!(
+        parse_payment_session(session.clone(), None)
+            .unwrap()
+            .return_url(),
+        None
+    );
+    for address in [
+        "merchant-app://orders/1",
+        "HTTP://Merchant.Example:80/orders/%FF#details",
+        "http://127.0.0.1/orders/1",
+        "http://127.0.0.1.:8080/orders/1",
+        "http://１２７.０.０.１/orders/1",
+        "http://127。0。0。1/orders/1",
+        "http://[::1]:65535/orders/1",
+        "http://merchant.example:0/orders/1",
+        &max_length,
+    ] {
+        input["returnUrl"] = json!(address);
+        session["returnUrl"] = json!(address);
+        assert_eq!(
+            parse_checkout_input(input.clone()).unwrap().return_url(),
+            Some(address)
+        );
+        assert_eq!(
+            parse_payment_session(session.clone(), Some("https://connect.invisipay.fi"))
+                .unwrap()
+                .return_url(),
+            Some(address)
+        );
+    }
+    let too_long = format!("{max_length}a");
+    for address in [
+        "",
+        "/orders/1",
+        "//merchant.example/orders/1",
+        "merchant-app:",
+        "http:merchant.example/orders/1",
+        "http:///orders/1",
+        "http://[invalid]/orders/1",
+        "http://[fe80::1%25en0]/orders/1",
+        "http://%65xample.com/orders/1",
+        "http://127.0.0.999/orders/1",
+        "http://127.1/orders/1",
+        "http://0177.0.0.1/orders/1",
+        "http://0x7f000001/orders/1",
+        "http://merchant.example:65536/orders/1",
+        "http://merchant.example/orders/1 2",
+        "http://merchant.example/orders/1\u{a0}2",
+        "http://merchant.example/orders/1\u{85}2",
+        "http://merchant.example/orders/1\u{feff}2",
+        "http://merchant.example/orders\\1",
+        "http://merchant.example/orders/%2",
+        &too_long,
+    ] {
+        input["returnUrl"] = json!(address);
+        session["returnUrl"] = json!(address);
+        assert!(parse_checkout_input(input.clone()).is_err(), "{address}");
+        assert!(
+            parse_payment_session(session.clone(), None).is_err(),
+            "{address}"
+        );
+    }
+    input["returnUrl"] = Value::Null;
+    session["returnUrl"] = Value::Null;
+    assert!(parse_checkout_input(input).is_err());
+    assert!(parse_payment_session(session, None).is_err());
+}
+
+#[tokio::test]
+async fn return_url_survives_402_and_authenticated_reads_without_being_requested() {
+    let checkout = parse_checkout(fixture("checkout")).unwrap();
+    let address = "HTTP://Merchant.Example:80/orders/%FF#details";
+    for (initial, updated) in [
+        (Some(address), Some("merchant-app://orders/1")),
+        (Some(address), None),
+        (None, Some(address)),
+    ] {
+        let fake = Arc::new(Fake::default());
+        let mut session = fixture("session");
+        if let Some(address) = initial {
+            session["returnUrl"] = json!(address);
+        }
+        let parsed = parse_payment_session(session.clone(), None).unwrap();
+        let response = payment_required_response(&parsed, &checkout).unwrap();
+        assert_eq!(parse_json(&response.body).unwrap(), session);
+        let mut client = IppClient::from_payment_required_with_transport(
+            response,
+            fake.clone(),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert!(fake.calls.lock().unwrap().is_empty());
+        let settled_address = |name| {
+            let mut result = named_fixture(name);
+            if let Some(address) = initial {
+                result["returnUrl"] = json!(address);
+            }
+            result
+        };
+        let terminal = settled_address(if updated.is_some() {
+            "succeeded"
+        } else {
+            "expired-with-exception"
+        });
+        fake.replies
+            .lock()
+            .unwrap()
+            .push_back(reply(terminal.clone()));
+        assert_eq!(
+            client.read_session(None).await.unwrap().return_url(),
+            initial
+        );
+        let mut changed = terminal;
+        if let Some(address) = updated {
+            changed["returnUrl"] = json!(address);
+        } else {
+            changed.as_object_mut().unwrap().remove("returnUrl");
+        }
+        fake.replies.lock().unwrap().push_back(reply(changed));
+        assert!(matches!(
+            client.read_session(None).await,
+            Err(Error::InvalidMessage)
+        ));
+        let calls = fake.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls
+            .iter()
+            .all(|call| call.method == "GET" && call.url == checkout.session_url()));
+    }
+}
+
+#[tokio::test]
+async fn return_url_rejects_session_token_in_402_and_authenticated_reads() {
+    let checkout = parse_checkout(fixture("checkout")).unwrap();
+    let (_, token) = parse_checkout_entry(checkout.checkout_url()).unwrap();
+    let encoded = format!("%{:02x}{}", token.as_bytes()[0], &token[1..]);
+    for secret in [&token, &encoded] {
+        let mut session = fixture("session");
+        let parsed = parse_payment_session(session.clone(), None).unwrap();
+        let mut response = payment_required_response(&parsed, &checkout).unwrap();
+        session["returnUrl"] = json!(format!("http://merchant.example/%FF#{secret}"));
+        let parsed = parse_payment_session(session.clone(), None).unwrap();
+        assert!(matches!(
+            payment_required_response(&parsed, &checkout),
+            Err(Error::InvalidMessage)
+        ));
+        response.body = serde_json::to_vec(&session).unwrap();
+        let fake = Arc::new(Fake::default());
+        assert!(matches!(
+            IppClient::from_payment_required_with_transport(
+                response,
+                fake.clone(),
+                Duration::from_secs(1)
+            ),
+            Err(Error::InvalidMessage)
+        ));
+        assert!(fake.calls.lock().unwrap().is_empty());
+        fake.replies.lock().unwrap().push_back(reply(session));
+        let mut client = IppClient::from_checkout_with_transport(
+            &checkout,
+            fake.clone(),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert!(matches!(
+            client.read_session(None).await,
+            Err(Error::InvalidMessage)
+        ));
+        assert_eq!(fake.calls.lock().unwrap().len(), 1);
+    }
+}
 #[tokio::test]
 async fn confirm_credential_and_recovery_keep_original_links_and_terms() {
     let fake = Arc::new(Fake::default());
@@ -207,6 +388,7 @@ async fn merchant_creation_replays_expired_input_across_service_origins() {
     let fake = Arc::new(Fake::default());
     let mut input = fixture("input");
     input["expiresAt"] = json!("2000-01-01T00:00:00Z");
+    input["returnUrl"] = json!("merchant-app://orders/1");
     let input = parse_checkout_input(input).unwrap();
     let checkout = json!({"ippVersion":1,"type":"checkout","sessionUrl":"https://connect.invisipay.fi/session","checkoutUrl":create_checkout_url("https://connect.invisipay.fi/session","wallet-token","https://wallet.example.test/checkout").unwrap(),"expiresAt":input.expires_at()});
     for _ in 0..2 {
@@ -221,6 +403,16 @@ async fn merchant_creation_replays_expired_input_across_service_origins() {
         Duration::from_secs(1),
     )
     .unwrap();
+    for secret in ["merchant-token", "%6derchant-token"] {
+        let mut bad_input = fixture("input");
+        bad_input["returnUrl"] = json!(format!("merchant-app://orders/%FF#{secret}"));
+        let bad_input = parse_checkout_input(bad_input).unwrap();
+        assert!(matches!(
+            merchant.create_checkout(&bad_input, "same-key", None).await,
+            Err(Error::InvalidMessage)
+        ));
+    }
+    assert!(fake.calls.lock().unwrap().is_empty());
     for _ in 0..2 {
         let c = merchant
             .create_checkout(&input, "same-key", None)
@@ -234,6 +426,10 @@ async fn merchant_creation_replays_expired_input_across_service_origins() {
         "https://merchant.example.test/create?version=1"
     );
     assert_eq!(calls[0].body, calls[1].body);
+    assert_eq!(
+        parse_json(calls[0].body.as_deref().unwrap()).unwrap()["returnUrl"],
+        "merchant-app://orders/1"
+    );
     assert_eq!(
         calls[0].headers["idempotency-key"],
         calls[1].headers["idempotency-key"]
@@ -499,6 +695,55 @@ async fn credit_key_in_later_session_links_is_rejected_and_original_url_is_retai
         );
     }
 }
+
+#[tokio::test]
+async fn first_credit_request_rechecks_the_cached_return_url() {
+    let request = named_fixture("credit-request");
+    let secret = request["credit"]["creditSharedKey"].as_str().unwrap();
+    let encoded = format!("%{:02x}{}", secret.as_bytes()[0], &secret[1..]);
+    for (leak, confirm) in [(secret, true), (encoded.as_str(), false)] {
+        let fake = Arc::new(Fake::default());
+        let mut session = named_fixture("credit-open");
+        session["returnUrl"] = json!(format!("merchant-app://orders/%FF#{leak}"));
+        let mut request_response = reply(request.clone());
+        let request_url = "https://connect.invisipay.fi/credit-request";
+        if confirm {
+            request_response.status = 201;
+            request_response
+                .headers
+                .insert("Location".into(), request_url.into());
+        } else {
+            session["status"] = json!("requires_action");
+            session["activeRequestId"] = request["requestId"].clone();
+            session["links"]["request"] = json!({"href": request_url, "method": "GET"});
+        }
+        fake.replies
+            .lock()
+            .unwrap()
+            .extend([reply(session), request_response]);
+        let mut client = IppClient::with_transport(
+            "https://connect.invisipay.fi/session",
+            "opaque",
+            fake.clone(),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert!(client
+            .read_session(None)
+            .await
+            .unwrap()
+            .return_url()
+            .is_some());
+        let result = if confirm {
+            client.confirm("base_usdc", "confirm-1", None).await
+        } else {
+            client.read_request(None).await
+        };
+        assert!(matches!(result, Err(Error::InvalidMessage)));
+        assert_eq!(fake.calls.lock().unwrap().len(), 2);
+    }
+}
+
 #[tokio::test]
 async fn cached_successful_receipt_must_match_a_request_read_after_recovery() {
     let fake = Arc::new(Fake::default());

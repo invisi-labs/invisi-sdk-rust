@@ -163,6 +163,9 @@ impl Checkout {
     }
 }
 impl CheckoutInput {
+    pub fn return_url(&self) -> Option<&str> {
+        self.0["returnUrl"].as_str()
+    }
     pub fn mode(&self) -> Mode {
         typed(&self.0["mode"])
     }
@@ -174,6 +177,9 @@ impl CheckoutInput {
     }
 }
 impl PaymentSession {
+    pub fn return_url(&self) -> Option<&str> {
+        self.0["returnUrl"].as_str()
+    }
     pub fn session_id(&self) -> &str {
         self.0["sessionId"].as_str().unwrap()
     }

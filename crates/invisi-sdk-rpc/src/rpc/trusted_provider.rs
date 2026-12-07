@@ -262,6 +262,19 @@ impl<T: RpcTransport> CanonicalChain for TrustedProvider<T> {
                 // original live batched path. Never mix stored and live history.
                 headers.clear();
             }
+            self.canonical_blocks(numbers)
+                .unwrap_or_else(|| numbers.iter().map(|number| self.block(*number)).collect())
+        })())
+    }
+    fn canonical_blocks(&self, numbers: &[u64]) -> Option<Result<Vec<CanonicalBlock>>> {
+        let result = (|| {
+            if numbers.is_empty() || numbers.iter().any(|n| *n > i64::MAX as u64) {
+                return Err(Error::Invalid(
+                    "nonempty signed-64-bit header numbers required",
+                ));
+            }
+            let transport = &self.ethereum.rpc.transport;
+            let mut headers = Vec::with_capacity(numbers.len());
             for chunk in numbers.chunks(20) {
                 let requests = chunk
                     .iter()
@@ -284,7 +297,18 @@ impl<T: RpcTransport> CanonicalChain for TrustedProvider<T> {
                 }
             }
             Ok(headers)
-        })())
+        })();
+        match result {
+            Err(Error::Remote {
+                code: -32601 | -32602 | -32004,
+                ..
+            })
+            | Err(Error::Http {
+                status: 400 | 405 | 413 | 501,
+                ..
+            }) => None,
+            result => Some(result),
+        }
     }
     fn chain_id(&self) -> Result<u64> {
         self.ethereum.chain_id()

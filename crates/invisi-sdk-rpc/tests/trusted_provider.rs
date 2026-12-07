@@ -541,6 +541,94 @@ fn historical_headers_only_fallback_for_explicit_compatibility_errors() {
     }
 }
 #[test]
+fn canonical_batches_observe_live_reorg_instead_of_stale_indexed_headers() {
+    let f = RangeFacts::new("");
+    let p = f.provider();
+    let stale = p.blocks(&[10]).unwrap().unwrap().remove(0);
+    f.requests.lock().unwrap().clear();
+    for numbers in [vec![10], vec![10, 11], vec![3, 1, 3], (1..=45).collect()] {
+        let live = p.canonical_blocks(&numbers).unwrap().unwrap();
+        assert_eq!(live.iter().map(|b| b.number).collect::<Vec<_>>(), numbers);
+        for header in live {
+            assert_eq!(header, p.block(header.number).unwrap());
+            if header.number == 10 {
+                assert_ne!(header.hash, stale.hash);
+            }
+        }
+    }
+    for request in f.requests.lock().unwrap().iter() {
+        if let Some(batch) = request.as_array() {
+            assert!(batch.len() <= 20);
+            assert!(batch
+                .iter()
+                .all(|row| row["method"] == "invisi_readChainState"));
+        } else {
+            assert_eq!(request["method"], "invisi_readChainState");
+        }
+    }
+}
+
+#[test]
+fn canonical_batches_fail_closed_on_malformed_or_unauthenticated_live_headers() {
+    for corrupt in [
+        "missing",
+        "duplicate",
+        "extra",
+        "id",
+        "hash",
+        "number",
+        "deployment",
+        "ambiguous",
+        "error",
+        "null-error",
+        "missing-message",
+        "missing-code",
+        "missing-result",
+    ] {
+        let f = facts("");
+        let p = TrustedProvider::new(
+            BatchFacts {
+                facts: f.clone(),
+                corrupt,
+                calls: Default::default(),
+            },
+            f.deployment,
+        )
+        .unwrap();
+        assert!(
+            p.canonical_blocks(&[10, 11]).unwrap().is_err(),
+            "{corrupt} accepted"
+        );
+    }
+}
+
+#[test]
+fn canonical_batches_fallback_only_for_explicit_batch_compatibility_errors() {
+    struct Refuse {
+        code: i64,
+    }
+    impl RpcTransport for Refuse {
+        fn send(&self, request: &Value) -> Result<Value> {
+            assert!(request.is_array());
+            Err(Error::Remote {
+                code: self.code,
+                message: "batch refused".into(),
+                data: None,
+            })
+        }
+    }
+    for code in [-32601, -32602, -32004, -32000] {
+        let p = TrustedProvider::new(Refuse { code }, facts("").deployment).unwrap();
+        let result = p.canonical_blocks(&[10, 11]);
+        if code == -32000 {
+            assert!(result.unwrap().is_err());
+        } else {
+            assert!(result.is_none());
+        }
+    }
+}
+
+#[test]
 fn historical_headers_preserve_sparse_live_reads_and_validate_before_network() {
     let f = RangeFacts::new("");
     let p = f.provider();

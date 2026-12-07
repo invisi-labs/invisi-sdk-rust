@@ -25,6 +25,10 @@ pub trait SessionSource: Send + Sync {
     fn blocks(&self, _numbers: &[u64]) -> Option<Result<Vec<CanonicalBlock>>> {
         None
     }
+    /// Optional live canonical headers for reorg fences; indexed history is insufficient.
+    fn canonical_blocks(&self, _numbers: &[u64]) -> Option<Result<Vec<CanonicalBlock>>> {
+        None
+    }
     fn discover(&self, from: u64, to: u64) -> Result<Vec<B256>>;
     fn receipt(&self, hash: B256) -> Result<Option<CanonicalReceipt>>;
     fn transaction(&self, hash: B256) -> Result<Option<CanonicalTransaction>>;
@@ -103,6 +107,11 @@ impl<T: RpcTransport, C: CanonicalHead + ChainReceipts + ChainTransactions> Sess
     fn blocks(&self, numbers: &[u64]) -> Option<Result<Vec<CanonicalBlock>>> {
         self.chain
             .blocks(numbers)
+            .map(|r| r.map_err(|e| e.to_string()))
+    }
+    fn canonical_blocks(&self, numbers: &[u64]) -> Option<Result<Vec<CanonicalBlock>>> {
+        self.chain
+            .canonical_blocks(numbers)
             .map(|r| r.map_err(|e| e.to_string()))
     }
     fn discover(&self, from: u64, to: u64) -> Result<Vec<B256>> {

@@ -523,7 +523,7 @@ impl PublicHistory {
                 .iter()
                 .map(|range| range.block.number)
                 .collect::<Vec<_>>();
-            let actual = match self.source.blocks(&numbers) {
+            let actual = match self.source.canonical_blocks(&numbers) {
                 Some(blocks) => blocks?,
                 None => numbers
                     .iter()
@@ -996,6 +996,7 @@ mod parallel_header_tests {
         batch: bool,
         batch_cancel: Option<CancellationToken>,
         batch_calls: AtomicUsize,
+        reorg: std::sync::atomic::AtomicBool,
     }
     impl SessionSource for Source {
         fn context(&self) -> ProtocolContext {
@@ -1020,7 +1021,11 @@ mod parallel_header_tests {
             }
             Ok(CanonicalBlock {
                 number: n,
-                hash: B256::with_last_byte(n as u8),
+                hash: B256::with_last_byte(if self.reorg.load(Ordering::SeqCst) {
+                    200
+                } else {
+                    n as u8
+                }),
                 parent_hash: B256::with_last_byte(if self.broken && n == 108 {
                     99
                 } else {
@@ -1033,7 +1038,14 @@ mod parallel_header_tests {
             self.batch.then(|| {
                 assert!(numbers.len() <= 256);
                 self.batch_calls.fetch_add(1, Ordering::SeqCst);
-                let result = numbers.iter().map(|n| self.block(*n)).collect();
+                let result = numbers
+                    .iter()
+                    .map(|n| {
+                        let mut block = self.block(*n)?;
+                        block.hash = B256::with_last_byte(*n as u8);
+                        Ok(block)
+                    })
+                    .collect();
                 if let Some(cancel) = &self.batch_cancel {
                     cancel.cancel();
                 }
@@ -1072,6 +1084,7 @@ mod parallel_header_tests {
                 batch: mode.starts_with("batch"),
                 batch_cancel: None,
                 batch_calls: AtomicUsize::new(0),
+                reorg: Default::default(),
             });
             let history = PublicHistory::new(
                 Arc::new(
@@ -1110,6 +1123,48 @@ mod parallel_header_tests {
         }
     }
     #[test]
+    fn cached_coverage_reorg_uses_live_headers_and_rewinds_stale_indexed_history() {
+        let source = Arc::new(Source {
+            active: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            broken: false,
+            failed: false,
+            batch: true,
+            batch_cancel: None,
+            batch_calls: AtomicUsize::new(0),
+            reorg: Default::default(),
+        });
+        let history = PublicHistory::new(
+            Arc::new(
+                PublicHistoryStore::new(
+                    Arc::new(MemoryAtomicRecords::default()),
+                    Retention::default(),
+                )
+                .unwrap(),
+            ),
+            PublicHistoryScope {
+                chain_id: 97,
+                protocol_address: Address::with_last_byte(1),
+                runtime_code_hash: B256::with_last_byte(42),
+                deployment_block: 100,
+            },
+            source.clone(),
+        )
+        .unwrap();
+        history
+            .acquire(100, 115, &CancellationToken::default())
+            .unwrap();
+        assert_eq!(history.snapshot().unwrap().coverage.len(), 1);
+        source.reorg.store(true, Ordering::SeqCst);
+        assert!(
+            history.validate_canonical().is_err(),
+            "stale historical anchor hid live reorg"
+        );
+        let state = history.snapshot().unwrap();
+        assert!(state.pages.is_empty() && state.coverage.is_empty());
+    }
+
+    #[test]
     fn full_history_page_uses_one_bulk_range_request() {
         let source = Arc::new(Source {
             active: AtomicUsize::new(0),
@@ -1119,6 +1174,7 @@ mod parallel_header_tests {
             batch: true,
             batch_cancel: None,
             batch_calls: AtomicUsize::new(0),
+            reorg: Default::default(),
         });
         let history = PublicHistory::new(
             Arc::new(
@@ -1157,6 +1213,7 @@ mod parallel_header_tests {
             batch: true,
             batch_cancel: Some(token.clone()),
             batch_calls: AtomicUsize::new(0),
+            reorg: Default::default(),
         });
         let history = PublicHistory::new(
             Arc::new(

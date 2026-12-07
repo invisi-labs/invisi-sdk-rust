@@ -15,6 +15,10 @@ pub trait CanonicalChain: Send + Sync {
     fn blocks(&self, _numbers: &[u64]) -> Option<Result<Vec<CanonicalBlock>>> {
         None
     }
+    /// Optional live canonical headers for reorg fences; must not use indexed history.
+    fn canonical_blocks(&self, _numbers: &[u64]) -> Option<Result<Vec<CanonicalBlock>>> {
+        None
+    }
     fn block_by_tag(&self, _tag: FinalityTag) -> Result<Option<CanonicalBlock>> {
         Err(Error::FinalityUnsupported)
     }
@@ -137,6 +141,9 @@ impl<T: RpcTransport> CanonicalChain for EthereumChain<T> {
             }
         }
         Some(Ok(output))
+    }
+    fn canonical_blocks(&self, numbers: &[u64]) -> Option<Result<Vec<CanonicalBlock>>> {
+        self.blocks(numbers)
     }
     fn code_at(&self, address: Address, block: Option<u64>) -> Result<Vec<u8>> {
         bytes(

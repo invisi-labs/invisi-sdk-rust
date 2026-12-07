@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.8
+
+- Reduce sync RPC round trips by reading and authenticating the indexed head without fetching finality-tag blocks when finality evidence is not requested. Full status reads retain finality authentication; indexed-head, membership and update reads retain deployment, chain and canonical-block validation.
+- Batch Ethereum canonical block reads and public-history coverage checks in groups of at most 20, preserving caller order and validating every returned height and stored anchor. Fall back to individual reads when batching is explicitly unsupported; changed history still rewinds and requires rebuilding, and incomplete coverage responses are rejected.
+- Keep cached public-history reorg fences on dedicated live canonical reads, including with the trusted Protocol RPC provider; indexed historical headers remain a scan optimization. Add regression coverage for stale indexed forks, bounded correlated live batches, invalid responses and indexed-head/membership reads without finality-tag requests.
+- Align all nine public crates, exact sibling dependencies, lockfile, current README examples and release tooling at 1.3.8. The private examples remain 0.1.0; protocol and C ABI versions, fee-lock/gas model identities and proving-resource pins are unchanged.
+
 ## 1.3.7
 
 - Support optional IPP checkout `returnUrl` values on checkout input and payment sessions, including HTTP(S) and custom application schemes. Preserve the original URL through merchant creation, HTTP 402 responses and authenticated reads; reject changes during session refresh. Validate URL syntax and length, reject malformed percent escapes and ambiguous HTTP hosts, and reject literal or percent-encoded session tokens, merchant credentials and Credit shared keys in return URLs. Return URLs remain metadata and are never requested by the SDK.

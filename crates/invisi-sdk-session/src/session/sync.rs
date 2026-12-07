@@ -93,9 +93,8 @@ impl<T: RpcTransport, C: CanonicalHead + ChainReceipts + ChainTransactions> Sess
         self.chain.head().map_err(|e| e.to_string())
     }
     fn indexed_head(&self) -> Result<CanonicalBlock> {
-        self.get_status()
+        self.get_indexed_head()
             .map_err(|e| e.to_string())?
-            .indexed_head
             .ok_or_else(|| "Protocol RPC has no indexed head".into())
     }
     fn block(&self, number: u64) -> Result<CanonicalBlock> {

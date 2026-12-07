@@ -96,20 +96,47 @@ impl<T: RpcTransport> CanonicalChain for EthereumChain<T> {
         quantity(&self.rpc.call("eth_chainId", json!([]))?)
     }
     fn block(&self, number: u64) -> Result<CanonicalBlock> {
-        let v = self.rpc.call(
+        let value = self.rpc.call(
             "eth_getBlockByNumber",
             json!([format!("0x{number:x}"), false]),
         )?;
-        let out = CanonicalBlock {
-            number: quantity(&v["number"])?,
-            timestamp: quantity(&v["timestamp"])?,
-            hash: hash(&v["hash"])?,
-            parent_hash: hash(&v["parentHash"])?,
-        };
-        if out.number != number {
-            return Err(Error::Invalid("incorrect canonical block number"));
+        parse_numbered_block(&value, number)
+    }
+    fn blocks(&self, numbers: &[u64]) -> Option<Result<Vec<CanonicalBlock>>> {
+        if numbers.len() <= 1 {
+            return None;
         }
-        Ok(out)
+        let mut output = Vec::with_capacity(numbers.len());
+        for chunk in numbers.chunks(20) {
+            let requests = chunk
+                .iter()
+                .map(|number| {
+                    (
+                        "eth_getBlockByNumber",
+                        json!([format!("0x{number:x}"), false]),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let rows = match self.rpc.batch(&requests) {
+                Ok(rows) => rows,
+                Err(Error::Remote {
+                    code: -32601 | -32602 | -32004,
+                    ..
+                })
+                | Err(Error::Http {
+                    status: 400 | 405 | 413 | 501,
+                    ..
+                }) => return None,
+                Err(error) => return Some(Err(error)),
+            };
+            for (row, number) in rows.iter().zip(chunk) {
+                match parse_numbered_block(row, *number) {
+                    Ok(block) => output.push(block),
+                    Err(error) => return Some(Err(error)),
+                }
+            }
+        }
+        Some(Ok(output))
     }
     fn code_at(&self, address: Address, block: Option<u64>) -> Result<Vec<u8>> {
         bytes(
@@ -131,6 +158,19 @@ impl<T: RpcTransport> CanonicalChain for EthereumChain<T> {
         Ok(bytes(&self.rpc.call("eth_call",json!([{"to":address,"data":format!("0x{}",hex::encode(data))},format!("0x{block:x}")]))?,0,32<<20)?)
     }
 }
+fn parse_numbered_block(value: &Value, number: u64) -> Result<CanonicalBlock> {
+    let block = CanonicalBlock {
+        number: quantity(&value["number"])?,
+        timestamp: quantity(&value["timestamp"])?,
+        hash: hash(&value["hash"])?,
+        parent_hash: hash(&value["parentHash"])?,
+    };
+    if block.number != number {
+        return Err(Error::Invalid("incorrect canonical block number"));
+    }
+    Ok(block)
+}
+
 pub struct ProtocolRpcClient<T: RpcTransport, C: CanonicalChain> {
     rpc: JsonRpc<T>,
     pub chain: C,
@@ -192,13 +232,21 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
         Ok(())
     }
     pub fn get_status(&self) -> Result<ProtocolStatus> {
-        let status = self.read_status_metadata()?;
+        let status = self.read_status_metadata(true)?;
         if let Some(head) = &status.indexed_head {
             self.canonical(head)?;
         }
         Ok(status)
     }
-    fn read_status_metadata(&self) -> Result<ProtocolStatus> {
+    pub fn get_indexed_head(&self) -> Result<Option<CanonicalBlock>> {
+        let head = self.read_status_metadata(false)?.indexed_head;
+        if let Some(block) = &head {
+            self.canonical(block)?;
+        }
+        Ok(head)
+    }
+
+    fn read_status_metadata(&self, authenticate_finality: bool) -> Result<ProtocolStatus> {
         if self.chain.chain_id()? != self.deployment.chain_id()? {
             return Err(Error::Invalid("provider chain mismatch"));
         }
@@ -224,6 +272,7 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
             .get("finality")
             .map(ChainFinality::parse)
             .transpose()?
+            .filter(|_| authenticate_finality)
             .map(|claim| authenticate_claim(&self.chain, claim));
         Ok(ProtocolStatus {
             indexed_head: head,
@@ -231,7 +280,7 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
         })
     }
     fn read_at(&self, block: &CanonicalBlock) -> Result<()> {
-        self.read_status_metadata()?;
+        self.read_status_metadata(false)?;
         if block.number < self.deployment.protocol.from_block {
             return Err(Error::Invalid("query predates deployment"));
         }
@@ -295,7 +344,7 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
                 field(root)?;
             }
         }
-        let status = self.get_status()?;
+        let indexed_head = self.get_indexed_head()?;
         self.canonical(block)?;
         if block.number < self.deployment.protocol.from_block {
             return Err(Error::Invalid("membership predates deployment"));
@@ -324,7 +373,7 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
         for anchor in anchors.values() {
             self.canonical(anchor)?;
         }
-        if let Some(head) = &status.indexed_head {
+        if let Some(head) = &indexed_head {
             self.canonical(head)?;
         }
         self.canonical(block)?;
@@ -484,7 +533,7 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
     }
     fn update_page(&self, from: u64, to: u64, method: &str) -> Result<(CanonicalBlock, Value)> {
         self.validate_update_range(from, to)?;
-        let status = self.read_status_metadata()?;
+        let status = self.read_status_metadata(false)?;
         self.update_page_with_status(from, to, method, &status)
     }
     fn update_page_with_status(
@@ -584,7 +633,7 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
         to: u64,
     ) -> Result<(UpdatePage<NoteOutput>, UpdatePage<CreditTransition>)> {
         self.validate_update_range(from, to)?;
-        let status = self.read_status_metadata()?;
+        let status = self.read_status_metadata(false)?;
         let (note_block, notes) =
             self.update_page_with_status(from, to, "invisi_getNoteUpdates", &status)?;
         let note_rows = list_or_null(
@@ -832,7 +881,7 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
         if transaction == B256::ZERO {
             return Err(Error::Invalid("nonzero transaction hash required"));
         }
-        self.read_status_metadata()?;
+        self.read_status_metadata(false)?;
         let v = self.rpc.call(
             if credit {
                 "invisi_getTransactionCreditUpdates"

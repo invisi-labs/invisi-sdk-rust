@@ -514,8 +514,30 @@ impl PublicHistory {
     }
     pub fn validate_canonical(&self) -> Result<()> {
         let state = self.snapshot()?;
-        for range in &state.coverage {
-            if self.source.block(range.block.number)? != range.block {
+        self.validate_coverage(&state.coverage)
+    }
+
+    fn validate_coverage(&self, coverage: &[CoverageRange]) -> Result<()> {
+        for ranges in coverage.chunks(20) {
+            let numbers = ranges
+                .iter()
+                .map(|range| range.block.number)
+                .collect::<Vec<_>>();
+            let actual = match self.source.blocks(&numbers) {
+                Some(blocks) => blocks?,
+                None => numbers
+                    .iter()
+                    .map(|number| self.source.block(*number))
+                    .collect::<Result<Vec<_>>>()?,
+            };
+            if actual.len() != ranges.len() {
+                return Err("incomplete public canonical coverage response".into());
+            }
+            if actual
+                .iter()
+                .zip(ranges)
+                .any(|(block, range)| block != &range.block)
+            {
                 self.store.rewind(&self.scope, None)?;
                 return Err("public canonical history changed; rebuild required".into());
             }
@@ -616,12 +638,7 @@ impl PublicHistory {
         };
         cancel.check()?;
         let before = self.snapshot()?;
-        for r in &before.coverage {
-            if self.source.block(r.block.number)? != r.block {
-                self.store.rewind(&self.scope, None)?;
-                return Err("public canonical history changed; rebuild required".into());
-            }
-        }
+        self.validate_coverage(&before.coverage)?;
         let mut receipts = std::collections::BTreeMap::new();
         let mut headers = vec![];
         let mut memberships = vec![];

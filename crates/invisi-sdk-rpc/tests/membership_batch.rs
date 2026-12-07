@@ -37,6 +37,9 @@ struct Counts {
 }
 struct Chain(Arc<Counts>);
 impl CanonicalChain for Chain {
+    fn block_by_tag(&self, _: FinalityTag) -> Result<Option<CanonicalBlock>> {
+        panic!("membership and indexed-head queries must not request finality tags");
+    }
     fn chain_id(&self) -> Result<u64> {
         self.0.chain_ids.fetch_add(1, Ordering::SeqCst);
         Ok(97)
@@ -89,7 +92,14 @@ impl RpcTransport for Transport {
         let value = match q["method"].as_str().unwrap() {
             "invisi_getStatus" => {
                 self.counts.status.fetch_add(1, Ordering::SeqCst);
-                json!({"apiVersion":if self.bad_status {"v2"}else{"v1"},"protocolVersion":"1","deployment":deployment(),"indexedHead":block()})
+                let head = json!({"status":"available","block":block()});
+                json!({
+                    "apiVersion":if self.bad_status {"v2"}else{"v1"},
+                    "protocolVersion":"1",
+                    "deployment":deployment(),
+                    "indexedHead":block(),
+                    "finality":{"latest":head,"safe":head,"finalized":head},
+                })
             }
             "invisi_getRoots" => {
                 self.counts.roots.fetch_add(1, Ordering::SeqCst);
@@ -307,5 +317,54 @@ fn highest_leaf_sets_common_root_and_preserves_caller_order() {
             indices
         );
         assert_eq!(proofs[0].root, proofs[1].root);
+    }
+}
+
+#[test]
+fn ethereum_bulk_headers_are_bounded_and_bind_every_returned_height() {
+    struct Headers {
+        batch_sizes: Arc<std::sync::Mutex<Vec<usize>>>,
+        corrupt: bool,
+    }
+    impl RpcTransport for Headers {
+        fn send(&self, request: &Value) -> Result<Value> {
+            let requests = request.as_array().expect("expected an RPC batch");
+            self.batch_sizes.lock().unwrap().push(requests.len());
+            Ok(Value::Array(requests.iter().rev().map(|row| {
+                let number = row["params"][0].as_str().unwrap();
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": row["id"],
+                    "result": {
+                        "number": if self.corrupt && number == "0x15" { "0x0" } else { number },
+                        "timestamp": "0x1",
+                        "hash": B256::with_last_byte(1),
+                        "parentHash": B256::ZERO,
+                    }
+                })
+            }).collect()))
+        }
+    }
+    let numbers = (1..=23).collect::<Vec<_>>();
+    for corrupt in [false, true] {
+        let sizes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let chain = EthereumChain::new(Headers {
+            batch_sizes: sizes.clone(),
+            corrupt,
+        });
+        let blocks = chain.blocks(&numbers).expect("bulk headers supported");
+        if corrupt {
+            assert!(blocks.is_err());
+        } else {
+            assert_eq!(
+                blocks
+                    .unwrap()
+                    .iter()
+                    .map(|block| block.number)
+                    .collect::<Vec<_>>(),
+                numbers
+            );
+        }
+        assert_eq!(*sizes.lock().unwrap(), [20, 3]);
     }
 }

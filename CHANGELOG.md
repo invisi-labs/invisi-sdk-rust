@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.9
+
+- Classify HTTP connection and response-body timeouts separately while preserving underlying error details and rate-limit retry metadata. Share the Android TLS client setup across RPC, proving-resource, IPP and Payment Router HTTP adapters.
+- Batch public-history Merkle membership verification in groups of at most 256, preserving each output position and validating response counts, proof identities, paths and canonical roots before caching. Retain sequential fallback for sources without batch support.
+- Make timeout test servers consume complete HTTP requests across partial reads, with fragmented and truncated request regression coverage.
+- Align all nine public crates, exact sibling dependencies, lockfile, current README examples and release tooling at 1.3.9. The private examples remain 0.1.0; protocol and C ABI versions, fee-lock/gas model identities and proving-resource pins are unchanged.
+
 ## 1.3.8
 
 - Reduce sync RPC round trips by reading and authenticating the indexed head without fetching finality-tag blocks when finality evidence is not requested. Full status reads retain finality authentication; indexed-head, membership and update reads retain deployment, chain and canonical-block validation.

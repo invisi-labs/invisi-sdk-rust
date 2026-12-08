@@ -3189,12 +3189,111 @@ fn public_sync_validates_canonical_coverage_even_when_fully_downloaded() {
     history
         .sync(PublicSyncOptions::default(), &CancellationToken::default())
         .unwrap();
+    assert_eq!(h.source.membership_batches.load(Ordering::SeqCst), 1);
     h.source.fork.store(true, Ordering::SeqCst);
     assert!(history
         .sync(PublicSyncOptions::default(), &CancellationToken::default())
         .is_err());
     assert_eq!(history.snapshot().unwrap().generation, 2);
     assert!(history.snapshot().unwrap().coverage.is_empty());
+}
+
+#[test]
+fn public_sync_rejects_a_bad_second_membership_without_committing_the_page() {
+    use crate::public_history::*;
+    let h = harness();
+    let wallet = wallet(1);
+    let owner = wallet.owner_address();
+    let keys = wallet.receiving_keys();
+    let first = h.note.clone();
+    let mut second = first.clone();
+    second.nonce += U256::from(1);
+    let notes = [first, second];
+    let leaves = notes.each_ref().map(|note| note.commitment().unwrap());
+    let commitments = leaves.map(sdk::field_word);
+    let deliveries = notes
+        .iter()
+        .zip(leaves)
+        .map(|(note, leaf)| abi::Delivery {
+            ciphertext: crate::delivery::encrypt_note(
+                &keys.viewing_public_key,
+                note,
+                &crate::delivery::DeliveryContext {
+                    context: context(),
+                    token_address: note.token_address,
+                    output_commitment: leaf,
+                },
+            )
+            .unwrap()
+            .into(),
+            clue: crate::fmd::create_clue(&keys.clue_key).unwrap().into(),
+        })
+        .collect();
+    h.source.receipt.lock().unwrap().logs = shield_receipt_logs(
+        notes[0].token_address,
+        owner,
+        notes[0].amount + notes[1].amount,
+        U256::from(2_000_000_100u64),
+        deliveries,
+        P::CommitmentsInserted {
+            treeId: U256::from(1),
+            startLeafIndex: 0,
+            commitments: commitments.to_vec(),
+        },
+    );
+
+    let mut first_path = [U256::ZERO; 16];
+    first_path[0] = leaves[1];
+    let root = sdk::merkle_root(leaves[0], 0, &first_path).unwrap();
+    h.chain.roots.lock().unwrap().insert(sdk::field_word(root));
+    *h.source.proofs.lock().unwrap() = BTreeMap::from([
+        (commitments[0], (1, 0, first_path, root)),
+        (commitments[1], (1, 1, [U256::ZERO; 16], root)),
+    ]);
+
+    let history = PublicHistory::new(
+        Arc::new(
+            PublicHistoryStore::new(
+                Arc::new(MemoryAtomicRecords::default()),
+                Retention::default(),
+            )
+            .unwrap(),
+        ),
+        PublicHistoryScope {
+            chain_id: context().chain_id,
+            protocol_address: sdk::word_address(context().protocol_address).unwrap(),
+            runtime_code_hash: B256::with_last_byte(42),
+            deployment_block: 0,
+        },
+        h.source.clone(),
+    )
+    .unwrap();
+    let cancel = CancellationToken::default();
+    assert!(history
+        .acquire(10, 10, &cancel)
+        .unwrap_err()
+        .contains("public membership proof mismatch"));
+    let state = history.snapshot().unwrap();
+    assert!(state.pages.is_empty() && state.coverage.is_empty());
+    assert_eq!(h.source.membership_batches.load(Ordering::SeqCst), 1);
+    assert_eq!(h.source.membership_reads.load(Ordering::SeqCst), 2);
+
+    h.source
+        .proofs
+        .lock()
+        .unwrap()
+        .get_mut(&commitments[1])
+        .unwrap()
+        .2[0] = leaves[0];
+    let (page, _) = history.acquire(10, 10, &cancel).unwrap();
+    assert_eq!(
+        page.memberships
+            .iter()
+            .map(|proof| proof.commitment)
+            .collect::<Vec<_>>(),
+        commitments
+    );
+    assert_eq!(h.source.membership_batches.load(Ordering::SeqCst), 2);
 }
 
 #[test]

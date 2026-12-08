@@ -696,6 +696,7 @@ impl PublicHistory {
                 .discover(cursor, end)?
                 .into_iter()
                 .collect::<std::collections::BTreeSet<_>>();
+            let mut membership_inputs = Vec::new();
             for hash in hashes {
                 let receipt = self
                     .source
@@ -716,25 +717,27 @@ impl PublicHistory {
                     },
                     &receipt,
                 )?;
-                for leaf in outputs
-                    .notes
-                    .iter()
-                    .map(|v| &v.leaf)
-                    .chain(outputs.credits.iter().map(|v| &v.leaf))
-                {
-                    page.verified_positions.push(format!(
-                        "{}:{}:{}",
-                        leaf.tree_id, leaf.leaf_index, leaf.commitment
-                    ));
-                    let proof = self.source.membership(
-                        &crate::rpc::MembershipInput {
+                membership_inputs.extend(
+                    outputs
+                        .notes
+                        .iter()
+                        .map(|value| &value.leaf)
+                        .chain(outputs.credits.iter().map(|value| &value.leaf))
+                        .map(|leaf| crate::rpc::MembershipInput {
                             tree_id: leaf.tree_id,
                             leaf_index: leaf.leaf_index,
                             commitment: leaf.commitment,
                             root: None,
-                        },
-                        &page.block,
-                    )?;
+                        }),
+                );
+                page.receipts.push(receipt);
+            }
+            for inputs in membership_inputs.chunks(256) {
+                let proofs = self.source.memberships(inputs, &page.block)?;
+                if proofs.len() != inputs.len() {
+                    return Err("incomplete public membership batch".into());
+                }
+                for (leaf, proof) in inputs.iter().zip(proofs) {
                     if proof.block != page.block
                         || proof.tree_id != leaf.tree_id
                         || proof.leaf_index != leaf.leaf_index
@@ -765,6 +768,10 @@ impl PublicHistory {
                     {
                         return Err("public membership root is not canonical".into());
                     }
+                    page.verified_positions.push(format!(
+                        "{}:{}:{}",
+                        leaf.tree_id, leaf.leaf_index, leaf.commitment
+                    ));
                     page.memberships.push(CachedMembership {
                         tree_id: leaf.tree_id,
                         leaf_index: leaf.leaf_index,
@@ -774,7 +781,6 @@ impl PublicHistory {
                         path,
                     })
                 }
-                page.receipts.push(receipt)
             }
             page.receipts
                 .sort_by_key(|r| (r.block.number, r.logs.first().map_or(0, |l| l.log_index)));

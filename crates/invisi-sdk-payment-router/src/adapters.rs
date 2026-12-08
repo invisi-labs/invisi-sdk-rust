@@ -299,7 +299,14 @@ pub struct ZeroExHttpTransport {
 }
 impl ZeroExHttpTransport {
     pub fn new(api_key: &str, endpoint: Option<&str>) -> Result<Self> {
-        let client = reqwest::Client::builder()
+        let client = reqwest::Client::builder();
+        #[cfg(target_os = "android")]
+        let client = client.tls_certs_only(
+            webpki_root_certs::TLS_SERVER_ROOT_CERTS
+                .iter()
+                .filter_map(|cert| reqwest::Certificate::from_der(cert.as_ref()).ok()),
+        );
+        let client = client
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(30))
             .build()

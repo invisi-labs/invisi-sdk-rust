@@ -25,6 +25,18 @@ pub enum Error {
     Invalid(&'static str),
     #[error("transport: {0}")]
     Transport(String),
+    #[error("RPC connection timeout")]
+    ConnectTimeout(#[source] reqwest::Error),
+    #[error("RPC timeout waiting for response headers")]
+    ResponseHeadersTimeout(#[source] reqwest::Error),
+    #[error("RPC response body read timeout")]
+    ResponseBodyTimeout(#[source] std::io::Error),
+    #[error("RPC request failed: {0}")]
+    Request(#[source] reqwest::Error),
+    #[error("RPC response body read failed: {0}")]
+    ResponseBody(#[source] std::io::Error),
+    #[error("RPC response JSON decode failed: {0}")]
+    ResponseJson(#[source] serde_json::Error),
     #[error("HTTP {status}")]
     Http {
         status: u16,

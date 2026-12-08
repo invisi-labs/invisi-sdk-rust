@@ -16,6 +16,17 @@ pub struct HttpTransport {
     max_response_bytes: u64,
     headers: reqwest::header::HeaderMap,
 }
+pub(crate) fn blocking_http_client() -> reqwest::blocking::ClientBuilder {
+    let client = reqwest::blocking::Client::builder();
+    #[cfg(target_os = "android")]
+    let client = client.tls_certs_only(
+        webpki_root_certs::TLS_SERVER_ROOT_CERTS
+            .iter()
+            .filter_map(|cert| reqwest::Certificate::from_der(cert.as_ref()).ok()),
+    );
+    client
+}
+
 impl HttpTransport {
     pub fn new(endpoint: &str) -> Result<Self> {
         let endpoint =
@@ -28,7 +39,8 @@ impl HttpTransport {
         {
             return Err(Error::Invalid("invalid RPC URL"));
         }
-        let client = reqwest::blocking::Client::builder()
+        let client = blocking_http_client()
+            .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -78,7 +90,11 @@ impl RpcTransport for HttpTransport {
             .headers(self.headers.clone())
             .json(request)
             .send()
-            .map_err(|e| Error::Transport(e.to_string()))?;
+            .map_err(|error| match (error.is_connect(), error.is_timeout()) {
+                (true, true) => Error::ConnectTimeout(error),
+                (_, true) => Error::ResponseHeadersTimeout(error),
+                _ => Error::Request(error),
+            })?;
         if !response.status().is_success() {
             return Err(Error::Http {
                 status: response.status().as_u16(),
@@ -93,11 +109,22 @@ impl RpcTransport for HttpTransport {
         response
             .take(self.max_response_bytes + 1)
             .read_to_end(&mut bytes)
-            .map_err(|e| Error::Transport(e.to_string()))?;
+            .map_err(|error| {
+                let timeout = error.kind() == std::io::ErrorKind::TimedOut
+                    || error
+                        .get_ref()
+                        .and_then(|cause| cause.downcast_ref::<reqwest::Error>())
+                        .is_some_and(reqwest::Error::is_timeout);
+                if timeout {
+                    Error::ResponseBodyTimeout(error)
+                } else {
+                    Error::ResponseBody(error)
+                }
+            })?;
         if bytes.len() as u64 > self.max_response_bytes {
             return Err(Error::Invalid("RPC response too large"));
         }
-        serde_json::from_slice(&bytes).map_err(|e| Error::Transport(e.to_string()))
+        serde_json::from_slice(&bytes).map_err(Error::ResponseJson)
     }
 }
 pub struct JsonRpc<T> {
@@ -271,5 +298,79 @@ impl HttpTransport {
                 })
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod transport_error_tests {
+    use super::*;
+    use std::{error::Error as _, io::Write, net::TcpListener, thread};
+
+    fn simulate(
+        scheme: &str,
+        response: &'static [u8],
+        connect: Duration,
+        total: Duration,
+    ) -> Error {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("{scheme}://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            if !response.is_empty() {
+                let mut request = [0; 4096];
+                stream.read(&mut request).unwrap();
+                stream.write_all(response).unwrap();
+            }
+            thread::sleep(Duration::from_millis(750));
+        });
+        let mut transport = HttpTransport::new(&endpoint).unwrap();
+        transport.client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .connect_timeout(connect)
+            .timeout(total)
+            .build()
+            .unwrap();
+        let error = transport
+            .send(&json!({"method":"invisi_getStatus"}))
+            .unwrap_err();
+        server.join().unwrap();
+        error
+    }
+
+    #[test]
+    fn classifies_tls_handshake_timeout() {
+        let error = simulate(
+            "https",
+            b"",
+            Duration::from_millis(150),
+            Duration::from_secs(2),
+        );
+        assert!(matches!(error, Error::ConnectTimeout(_)), "{error:?}");
+        assert!(error.source().is_some());
+    }
+
+    #[test]
+    fn classifies_response_body_timeout() {
+        let error = simulate(
+            "http",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{",
+            Duration::from_secs(1),
+            Duration::from_millis(300),
+        );
+        assert!(matches!(error, Error::ResponseBodyTimeout(_)), "{error:?}");
+        assert!(error.source().is_some());
+    }
+
+    #[test]
+    fn preserves_retry_after_on_rate_limit() {
+        let error = simulate(
+            "http",
+            b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nRetry-After: 7\r\n\r\n",
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        );
+        assert!(
+            matches!(error, Error::Http { status: 429, retry_after: Some(value) } if value == "7")
+        );
     }
 }

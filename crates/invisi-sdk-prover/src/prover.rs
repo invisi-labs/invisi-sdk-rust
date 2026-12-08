@@ -352,7 +352,14 @@ impl ResourceProvider {
             {
                 return Err("resource transport requires HTTPS".into());
             }
-            let client = reqwest::blocking::Client::builder()
+            let client = reqwest::blocking::Client::builder();
+            #[cfg(target_os = "android")]
+            let client = client.tls_certs_only(
+                webpki_root_certs::TLS_SERVER_ROOT_CERTS
+                    .iter()
+                    .filter_map(|cert| reqwest::Certificate::from_der(cert.as_ref()).ok()),
+            );
+            let client = client
                 .timeout(timeout)
                 .redirect(reqwest::redirect::Policy::limited(10))
                 .build()

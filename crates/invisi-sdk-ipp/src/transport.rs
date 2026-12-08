@@ -53,8 +53,15 @@ pub trait Transport: Send + Sync {
 pub struct ReqwestTransport(reqwest::Client);
 impl ReqwestTransport {
     pub fn new() -> Result<Self> {
+        let client = reqwest::Client::builder();
+        #[cfg(target_os = "android")]
+        let client = client.tls_certs_only(
+            webpki_root_certs::TLS_SERVER_ROOT_CERTS
+                .iter()
+                .filter_map(|cert| reqwest::Certificate::from_der(cert.as_ref()).ok()),
+        );
         Ok(Self(
-            reqwest::Client::builder()
+            client
                 .redirect(reqwest::redirect::Policy::none())
                 .https_only(true)
                 .build()

@@ -56,7 +56,7 @@ impl OfficialProvenanceClients {
     }
 }
 fn bootstrap_at(endpoint: &str, scope: &Scope) -> Result<ProvenanceClient, String> {
-    let http = reqwest::blocking::Client::builder()
+    let http = crate::rpc::blocking_http_client()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .build()

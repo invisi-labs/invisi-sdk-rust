@@ -304,7 +304,55 @@ impl HttpTransport {
 #[cfg(test)]
 mod transport_error_tests {
     use super::*;
-    use std::{error::Error as _, io::Write, net::TcpListener, thread};
+    use std::{
+        error::Error as _,
+        io::{self, BufRead, BufReader, Write},
+        net::TcpListener,
+        thread,
+    };
+
+    fn read_http_request(reader: impl Read) -> io::Result<()> {
+        let mut reader = BufReader::new(reader);
+        let mut content_length = 0;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line)? == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    content_length = value
+                        .trim()
+                        .parse::<usize>()
+                        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                }
+            }
+        }
+        let mut body = vec![0; content_length];
+        reader.read_exact(&mut body)
+    }
+
+    #[test]
+    fn reads_fragmented_http_request_and_rejects_truncation() {
+        struct Fragmented<'a>(&'a [u8]);
+        impl Read for Fragmented<'_> {
+            fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+                let length = output.len().min(3);
+                self.0.read(&mut output[..length])
+            }
+        }
+        let request = b"POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\ntest";
+        read_http_request(Fragmented(request)).unwrap();
+        for truncated in [&request[..20], &request[..request.len() - 1]] {
+            assert_eq!(
+                read_http_request(Fragmented(truncated)).unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof,
+            );
+        }
+    }
 
     fn simulate(
         scheme: &str,
@@ -317,8 +365,7 @@ mod transport_error_tests {
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             if !response.is_empty() {
-                let mut request = [0; 4096];
-                stream.read(&mut request).unwrap();
+                read_http_request(&mut stream).unwrap();
                 stream.write_all(response).unwrap();
             }
             thread::sleep(Duration::from_millis(750));

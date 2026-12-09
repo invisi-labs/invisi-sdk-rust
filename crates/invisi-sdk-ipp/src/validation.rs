@@ -579,7 +579,7 @@ fn receipt(v: &Value, credit: bool) -> Result<()> {
     Ok(())
 }
 pub fn parse_payment_session(v: Value, origin: Option<&str>) -> Result<crate::PaymentSession> {
-    let v = parse_json(&serde_json::to_vec(&v).map_err(|_| Error::InvalidMessage)?)?;
+    let mut v = parse_json(&serde_json::to_vec(&v).map_err(|_| Error::InvalidMessage)?)?;
     object(
         &v,
         &[
@@ -602,14 +602,20 @@ pub fn parse_payment_session(v: Value, origin: Option<&str>) -> Result<crate::Pa
         &["description", "returnUrl"],
     )?;
     header(&v, "payment_session")?;
+    if let Some(description) = v.get("description") {
+        if description.is_null() {
+            v.as_object_mut()
+                .ok_or(Error::InvalidMessage)?
+                .remove("description");
+        } else {
+            text(description)?;
+        }
+    }
     let m = mode(&v)?;
     text(&v["sessionId"])?;
     status(&v, true)?;
     object(&v["merchant"], &["name"], &[])?;
     text(&v["merchant"]["name"])?;
-    if let Some(d) = v.get("description") {
-        text(d)?;
-    }
     if let Some(address) = v.get("returnUrl") {
         return_url(address)?;
     }

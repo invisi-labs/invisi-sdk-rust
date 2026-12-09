@@ -113,6 +113,87 @@ fn checkout_entry_roundtrips_and_402_is_no_store() {
 }
 
 #[test]
+fn description_validation_distinguishes_session_and_checkout_input() {
+    let mut described_session = fixture("session");
+    let mut session = described_session.clone();
+    session.as_object_mut().unwrap().remove("description");
+    let input = fixture("input");
+    assert_eq!(
+        parse_payment_session(session.clone(), None)
+            .unwrap()
+            .as_value(),
+        &session
+    );
+    assert_eq!(
+        parse_checkout_input(input.clone()).unwrap().as_value(),
+        &input
+    );
+
+    let mut null_description = session.clone();
+    null_description["description"] = Value::Null;
+    assert_eq!(
+        parse_payment_session(null_description, None)
+            .unwrap()
+            .as_value(),
+        &session
+    );
+
+    let mut described_input = input.clone();
+    described_input["description"] = json!("A report");
+    assert_eq!(
+        parse_payment_session(described_session.clone(), None)
+            .unwrap()
+            .as_value(),
+        &described_session
+    );
+    assert_eq!(
+        parse_checkout_input(described_input.clone())
+            .unwrap()
+            .as_value(),
+        &described_input
+    );
+
+    for invalid in [json!(""), json!(1)] {
+        described_session["description"] = invalid.clone();
+        assert!(parse_payment_session(described_session.clone(), None).is_err());
+    }
+    for invalid in [Value::Null, json!(""), json!(1)] {
+        described_input["description"] = invalid;
+        assert!(parse_checkout_input(described_input.clone()).is_err());
+    }
+}
+
+#[tokio::test]
+async fn session_refresh_treats_null_description_as_omitted() {
+    let described_session = fixture("session");
+    let mut session = described_session.clone();
+    session.as_object_mut().unwrap().remove("description");
+    let mut null_description = session.clone();
+    null_description["description"] = Value::Null;
+    let fake = Arc::new(Fake::default());
+    let mut client = IppClient::with_transport(
+        "https://connect.invisipay.fi/session",
+        "opaque",
+        fake.clone(),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    fake.replies.lock().unwrap().extend([
+        reply(null_description.clone()),
+        reply(session.clone()),
+        reply(null_description),
+        reply(described_session),
+    ]);
+    for _ in 0..3 {
+        assert_eq!(
+            client.read_session(None).await.unwrap().as_value(),
+            &session
+        );
+    }
+    assert!(client.read_session(None).await.is_err());
+}
+
+#[test]
 fn return_url_validation_matches_checkout_input_and_session() {
     let max_length = format!("http://merchant.example/{}", "é".repeat(1012));
     let mut input = fixture("input");

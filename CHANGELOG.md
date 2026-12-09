@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.10
+
+- Reuse canonical block reads and authenticated indexed-head state within public-history scans, reducing repeated chain/RPC reads while retaining canonical-anchor, membership and deployment validation. Changed or incomplete history remains rejected or rewound for rebuilding.
+- Share deployment-scoped public history across wallet sessions and reuse validated coverage within each scan. Batch supported trusted inventory reads while keeping account secrets, wallet cursors and wallet state independent.
+- Align all nine public crates, exact sibling dependencies, lockfile, current README examples and release tooling at 1.3.10. The private examples remain 0.1.0; protocol and C ABI versions, fee-lock/gas model identities and proving-resource pins are unchanged.
+
 ## 1.3.9
 
 - Classify HTTP connection and response-body timeouts separately while preserving underlying error details and rate-limit retry metadata. Share the Android TLS client setup across RPC, proving-resource, IPP and Payment Router HTTP adapters.

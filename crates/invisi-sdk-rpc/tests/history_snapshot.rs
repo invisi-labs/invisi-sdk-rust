@@ -85,6 +85,64 @@ fn combined_history_reuses_one_authenticated_status_and_keeps_anchor_checks() {
     }
 }
 
+#[derive(Default)]
+struct BatchChain {
+    identity_reads: AtomicUsize,
+    block_reads: AtomicUsize,
+    reorg_at_exit: bool,
+    wrong_chain_at_exit: bool,
+}
+impl CanonicalChain for BatchChain {
+    fn chain_id(&self) -> Result<u64> {
+        let read = self.identity_reads.fetch_add(1, Ordering::SeqCst);
+        Ok(if read > 0 && self.wrong_chain_at_exit {
+            1
+        } else {
+            97
+        })
+    }
+    fn block(&self, n: u64) -> Result<CanonicalBlock> {
+        let read = self.block_reads.fetch_add(1, Ordering::SeqCst);
+        let mut b = block(n);
+        if read > 0 && self.reorg_at_exit {
+            b.hash = B256::ZERO;
+        }
+        Ok(b)
+    }
+    fn code_at(&self, _: Address, _: Option<u64>) -> Result<Vec<u8>> {
+        unreachable!()
+    }
+    fn call(&self, _: Address, _: &[u8], _: u64) -> Result<Vec<u8>> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn history_reuses_one_opening_anchor_but_rejects_chain_change_or_reorg_at_exit() {
+    for (reorg_at_exit, wrong_chain_at_exit) in [(false, false), (true, false), (false, true)] {
+        let client = ProtocolRpcClient::new(
+            Transport {
+                reads: Arc::default(),
+                wrong_anchor: false,
+            },
+            BatchChain {
+                reorg_at_exit,
+                wrong_chain_at_exit,
+                ..BatchChain::default()
+            },
+            deployment(),
+        )
+        .unwrap();
+        let result = client.get_history_updates(1, 10);
+        assert_eq!(result.is_err(), reorg_at_exit || wrong_chain_at_exit);
+        assert_eq!(client.chain.identity_reads.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            client.chain.block_reads.load(Ordering::SeqCst),
+            if wrong_chain_at_exit { 1 } else { 2 }
+        );
+    }
+}
+
 struct GrantTransport {
     token: Address,
     status: Value,

@@ -47,6 +47,33 @@ pub trait SessionSource: Send + Sync {
             .map(|input| self.membership(input, block))
             .collect()
     }
+    /// Returns ordered paths with the roots authenticated at the requested block.
+    fn public_history_memberships(
+        &self,
+        inputs: &[MembershipInput],
+        block: &CanonicalBlock,
+    ) -> Result<Vec<Membership>> {
+        let mut paths = Vec::with_capacity(inputs.len());
+        let mut roots = BTreeSet::new();
+        for batch in inputs.chunks(256) {
+            let proofs = self.memberships(batch, block)?;
+            if proofs.len() != batch.len() {
+                return Err("incomplete public membership batch".into());
+            }
+            for proof in &proofs {
+                if &proof.block != block {
+                    return Err("public membership binding mismatch".into());
+                }
+                if roots.insert((proof.tree_id, proof.root))
+                    && !self.known_root(proof.tree_id, proof.root, block)?
+                {
+                    return Err("public membership root is not canonical".into());
+                }
+            }
+            paths.extend(proofs);
+        }
+        Ok(paths)
+    }
     fn known_root(&self, _tree: u64, _root: B256, _block: &CanonicalBlock) -> Result<bool> {
         Err("shared public proofs require canonical root verification".into())
     }
@@ -142,6 +169,14 @@ impl<T: RpcTransport, C: CanonicalHead + ChainReceipts + ChainTransactions> Sess
         block: &CanonicalBlock,
     ) -> Result<Vec<Membership>> {
         self.get_memberships(inputs, block)
+            .map_err(|e| e.to_string())
+    }
+    fn public_history_memberships(
+        &self,
+        inputs: &[MembershipInput],
+        block: &CanonicalBlock,
+    ) -> Result<Vec<Membership>> {
+        self.get_public_history_memberships(inputs, block)
             .map_err(|e| e.to_string())
     }
     fn membership(&self, input: &MembershipInput, block: &CanonicalBlock) -> Result<Membership> {

@@ -732,55 +732,49 @@ impl PublicHistory {
                 );
                 page.receipts.push(receipt);
             }
-            for inputs in membership_inputs.chunks(256) {
-                let proofs = self.source.memberships(inputs, &page.block)?;
-                if proofs.len() != inputs.len() {
-                    return Err("incomplete public membership batch".into());
+            let proofs = self
+                .source
+                .public_history_memberships(&membership_inputs, &page.block)?;
+            if proofs.len() != membership_inputs.len() {
+                return Err("incomplete public membership batch".into());
+            }
+            for (leaf, proof) in membership_inputs.iter().zip(proofs) {
+                if proof.block != page.block
+                    || proof.tree_id != leaf.tree_id
+                    || proof.leaf_index != leaf.leaf_index
+                    || proof.leaf != leaf.commitment
+                    || proof.path.len() != 16
+                {
+                    return Err("public membership binding mismatch".into());
                 }
-                for (leaf, proof) in inputs.iter().zip(proofs) {
-                    if proof.block != page.block
-                        || proof.tree_id != leaf.tree_id
-                        || proof.leaf_index != leaf.leaf_index
-                        || proof.leaf != leaf.commitment
-                        || proof.path.len() != 16
-                    {
-                        return Err("public membership binding mismatch".into());
-                    }
-                    let path: [U256; 16] = proof
-                        .path
-                        .iter()
-                        .map(|p| U256::from_be_slice(p.as_slice()))
-                        .collect::<Vec<_>>()
-                        .try_into()
-                        .map_err(|_| "public membership depth mismatch")?;
-                    let root = U256::from_be_slice(proof.root.as_slice());
-                    if crate::sdk::merkle_root(
-                        U256::from_be_slice(leaf.commitment.as_slice()),
-                        u16::try_from(leaf.leaf_index).map_err(|_| "public leaf index overflow")?,
-                        &path,
-                    )? != root
-                    {
-                        return Err("public membership proof mismatch".into());
-                    }
-                    if !self
-                        .source
-                        .known_root(leaf.tree_id, proof.root, &page.block)?
-                    {
-                        return Err("public membership root is not canonical".into());
-                    }
-                    page.verified_positions.push(format!(
-                        "{}:{}:{}",
-                        leaf.tree_id, leaf.leaf_index, leaf.commitment
-                    ));
-                    page.memberships.push(CachedMembership {
-                        tree_id: leaf.tree_id,
-                        leaf_index: leaf.leaf_index,
-                        commitment: leaf.commitment,
-                        block: page.block.clone(),
-                        root,
-                        path,
-                    })
+                let path: [U256; 16] = proof
+                    .path
+                    .iter()
+                    .map(|p| U256::from_be_slice(p.as_slice()))
+                    .collect::<Vec<_>>()
+                    .try_into()
+                    .map_err(|_| "public membership depth mismatch")?;
+                let root = U256::from_be_slice(proof.root.as_slice());
+                if crate::sdk::merkle_root(
+                    U256::from_be_slice(leaf.commitment.as_slice()),
+                    u16::try_from(leaf.leaf_index).map_err(|_| "public leaf index overflow")?,
+                    &path,
+                )? != root
+                {
+                    return Err("public membership proof mismatch".into());
                 }
+                page.verified_positions.push(format!(
+                    "{}:{}:{}",
+                    leaf.tree_id, leaf.leaf_index, leaf.commitment
+                ));
+                page.memberships.push(CachedMembership {
+                    tree_id: leaf.tree_id,
+                    leaf_index: leaf.leaf_index,
+                    commitment: leaf.commitment,
+                    block: page.block.clone(),
+                    root,
+                    path,
+                })
             }
             page.receipts
                 .sort_by_key(|r| (r.block.number, r.logs.first().map_or(0, |l| l.log_index)));

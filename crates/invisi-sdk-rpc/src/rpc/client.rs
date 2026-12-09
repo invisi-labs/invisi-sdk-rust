@@ -4,6 +4,7 @@ use alloy_primitives::{keccak256, Address, B256, U256};
 use alloy_sol_types::SolCall;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::collections::{btree_map::Entry, BTreeMap};
 
 pub trait CanonicalChain: Send + Sync {
     /// Optional unpinned latest-state read; custom readers preserve legacy snapshots.
@@ -210,12 +211,43 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
         }
         Ok(())
     }
-    fn canonical(&self, block: &CanonicalBlock) -> Result<()> {
+    fn check_chain_id(&self) -> Result<()> {
         if self.chain.chain_id()? != self.deployment.chain_id()? {
             return Err(Error::Invalid("provider chain mismatch"));
         }
+        Ok(())
+    }
+    fn check_canonical_block(&self, block: &CanonicalBlock) -> Result<()> {
         if block.number > MAX_SAFE_INTEGER || self.chain.block(block.number)? != *block {
             return Err(Error::Invalid("canonical block mismatch"));
+        }
+        Ok(())
+    }
+    fn canonical(&self, block: &CanonicalBlock) -> Result<()> {
+        self.check_chain_id()?;
+        self.check_canonical_block(block)
+    }
+    fn observe_block(
+        &self,
+        observed: &mut BTreeMap<u64, CanonicalBlock>,
+        block: &CanonicalBlock,
+    ) -> Result<()> {
+        match observed.entry(block.number) {
+            Entry::Occupied(previous) if previous.get() != block => {
+                Err(Error::Invalid("conflicting canonical block observations"))
+            }
+            Entry::Occupied(_) => Ok(()),
+            Entry::Vacant(entry) => {
+                self.check_canonical_block(block)?;
+                entry.insert(block.clone());
+                Ok(())
+            }
+        }
+    }
+    fn fence_observed(&self, observed: &BTreeMap<u64, CanonicalBlock>) -> Result<()> {
+        self.check_chain_id()?;
+        for block in observed.values() {
+            self.check_canonical_block(block)?;
         }
         Ok(())
     }
@@ -254,9 +286,7 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
     }
 
     fn read_status_metadata(&self, authenticate_finality: bool) -> Result<ProtocolStatus> {
-        if self.chain.chain_id()? != self.deployment.chain_id()? {
-            return Err(Error::Invalid("provider chain mismatch"));
-        }
+        self.check_chain_id()?;
         let v = self.rpc.call("invisi_getStatus", json!([]))?;
         self.versions(&v)?;
         if ProtocolDeployment::parse(&v["deployment"])? != self.deployment {
@@ -325,6 +355,13 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
         if inputs.len() > 256 {
             return Err(Error::Invalid("membership batch exceeds 256"));
         }
+        self.get_public_history_memberships(inputs, block)
+    }
+    pub fn get_public_history_memberships(
+        &self,
+        inputs: &[MembershipInput],
+        block: &CanonicalBlock,
+    ) -> Result<Vec<Membership>> {
         if inputs.is_empty() {
             return Ok(Vec::new());
         }
@@ -351,14 +388,17 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
                 field(root)?;
             }
         }
-        let indexed_head = self.get_indexed_head()?;
-        self.canonical(block)?;
         if block.number < self.deployment.protocol.from_block {
             return Err(Error::Invalid("membership predates deployment"));
         }
+        let status = self.read_status_metadata(false)?;
+        let mut anchors = BTreeMap::new();
+        if let Some(head) = &status.indexed_head {
+            self.observe_block(&mut anchors, head)?;
+        }
+        self.observe_block(&mut anchors, block)?;
         let mut roots = HashMap::new();
         let mut known = HashMap::new();
-        let mut anchors = HashMap::new();
         let mut proofs = Vec::with_capacity(inputs.len());
         for input in inputs {
             let mut bound = input.clone();
@@ -377,13 +417,7 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
                 .1 = Some(proof.root);
             proofs.push(proof);
         }
-        for anchor in anchors.values() {
-            self.canonical(anchor)?;
-        }
-        if let Some(head) = &indexed_head {
-            self.canonical(head)?;
-        }
-        self.canonical(block)?;
+        self.fence_observed(&anchors)?;
         Ok(proofs)
     }
     fn membership_in_batch(
@@ -393,7 +427,7 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
         highest_leaf: u32,
         roots_cache: &mut HashMap<u64, Vec<RootAnchor>>,
         known_cache: &mut HashMap<(u64, B256), bool>,
-        anchors: &mut HashMap<u64, CanonicalBlock>,
+        anchors: &mut BTreeMap<u64, CanonicalBlock>,
     ) -> Result<Membership> {
         if input.tree_id == 0
             || input.tree_id > MAX_SAFE_INTEGER
@@ -430,16 +464,7 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
                 continue;
             }
             field(root.root)?;
-            match anchors.get(&root.block.number) {
-                Some(previous) if previous != &root.block => {
-                    return Err(Error::Invalid("conflicting root anchors"))
-                }
-                Some(_) => {}
-                None => {
-                    self.canonical(&root.block)?;
-                    anchors.insert(root.block.number, root.block.clone());
-                }
-            }
+            self.observe_block(anchors, &root.block)?;
             let key = (input.tree_id, root.root);
             let known = if let Some(value) = known_cache.get(&key) {
                 *value
@@ -453,6 +478,9 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
                     .abi_encode(),
                     block.number,
                 )?;
+                if bytes.len() != 32 {
+                    return Err(Error::Invalid("invalid canonical root response"));
+                }
                 let value = InvisiCore::rootHistoryCall::abi_decode_returns_validate(&bytes)
                     .map_err(|_| Error::Invalid("invalid ABI return"))?;
                 known_cache.insert(key, value);
@@ -541,16 +569,12 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
     fn update_page(&self, from: u64, to: u64, method: &str) -> Result<(CanonicalBlock, Value)> {
         self.validate_update_range(from, to)?;
         let status = self.read_status_metadata(false)?;
-        self.update_page_with_status(from, to, method, &status)
+        let block = self.update_block(to, &status)?;
+        let result = self.updates_at(from, &block, method)?;
+        self.canonical(&block)?;
+        Ok((block, result))
     }
-    fn update_page_with_status(
-        &self,
-        from: u64,
-        to: u64,
-        method: &str,
-        status: &ProtocolStatus,
-    ) -> Result<(CanonicalBlock, Value)> {
-        self.validate_update_range(from, to)?;
+    fn update_block(&self, to: u64, status: &ProtocolStatus) -> Result<CanonicalBlock> {
         let head = status
             .indexed_head
             .as_ref()
@@ -567,15 +591,17 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
                 "indexed head disagrees with requested canonical block",
             ));
         }
-        let params = vec![json!({"fromBlock":from,"toBlock":to,"blockHash":block.hash})];
+        Ok(block)
+    }
+    fn updates_at(&self, from: u64, block: &CanonicalBlock, method: &str) -> Result<Value> {
+        let params = vec![json!({"fromBlock":from,"toBlock":block.number,"blockHash":block.hash})];
         let v = self.rpc.call(method, Value::Array(params))?;
         if method != "invisi_getCreditTransitions" {
             if hash(&v["blockHash"])? != block.hash {
                 return Err(Error::Invalid("update anchor mismatch"));
             }
         }
-        self.canonical(&block)?;
-        Ok((block, v))
+        Ok(v)
     }
     fn leaf_rows<A: Clone + PartialEq>(
         &self,
@@ -583,6 +609,7 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
         from: u64,
         to: u64,
         parse: fn(&Value) -> invisi_sdk_protocol::Result<A>,
+        mut check: impl FnMut(&CanonicalBlock) -> Result<()>,
     ) -> Result<Vec<A>> {
         let mut positions = HashMap::new();
         let mut commitments = HashMap::new();
@@ -592,7 +619,7 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
             if leaf.block.number < from || leaf.block.number > to {
                 return Err(Error::Invalid("output outside requested range"));
             }
-            self.canonical(&leaf.block)?;
+            check(&leaf.block)?;
             let position = (leaf.tree_id, leaf.leaf_index);
             let fingerprint = parse(row)?;
             if positions.get(&position).is_some_and(|s| s != &fingerprint)
@@ -610,7 +637,13 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
         }
         Ok(out)
     }
-    fn transitions(&self, rows: &[Value], from: u64, to: u64) -> Result<Vec<CreditTransition>> {
+    fn transitions(
+        &self,
+        rows: &[Value],
+        from: u64,
+        to: u64,
+        mut check: impl FnMut(&CanonicalBlock) -> Result<()>,
+    ) -> Result<Vec<CreditTransition>> {
         let mut seen = HashMap::new();
         let mut out = Vec::new();
         for row in rows {
@@ -618,7 +651,7 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
             if item.block.number < from || item.block.number > to {
                 return Err(Error::Invalid("transition outside requested range"));
             }
-            self.canonical(&item.block)?;
+            check(&item.block)?;
             let key = (item.block.number, item.log_index);
             if let Some(previous) = seen.get(&key) {
                 if previous != &item {
@@ -641,29 +674,29 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
     ) -> Result<(UpdatePage<NoteOutput>, UpdatePage<CreditTransition>)> {
         self.validate_update_range(from, to)?;
         let status = self.read_status_metadata(false)?;
-        let (note_block, notes) =
-            self.update_page_with_status(from, to, "invisi_getNoteUpdates", &status)?;
+        let block = self.update_block(to, &status)?;
+        let mut observed = BTreeMap::from([(to, block.clone())]);
+        let notes = self.updates_at(from, &block, "invisi_getNoteUpdates")?;
+        let credits = self.updates_at(from, &block, "invisi_getCreditTransitions")?;
         let note_rows = list_or_null(
             notes
                 .get("notes")
                 .ok_or(Error::Invalid("Note list required"))?,
         )?;
-        let note_items = self.leaf_rows(note_rows, from, to, NoteOutput::parse)?;
-        self.canonical(&note_block)?;
-        let (credit_block, credits) =
-            self.update_page_with_status(from, to, "invisi_getCreditTransitions", &status)?;
-        let credit_items = self.transitions(list_or_null(&credits)?, from, to)?;
-        self.canonical(&credit_block)?;
-        if note_block != credit_block {
-            return Err(Error::Invalid("history update anchor mismatch"));
-        }
+        let note_items = self.leaf_rows(note_rows, from, to, NoteOutput::parse, |anchor| {
+            self.observe_block(&mut observed, anchor)
+        })?;
+        let credit_items = self.transitions(list_or_null(&credits)?, from, to, |anchor| {
+            self.observe_block(&mut observed, anchor)
+        })?;
+        self.fence_observed(&observed)?;
         Ok((
             UpdatePage {
-                block: note_block,
+                block: block.clone(),
                 items: note_items,
             },
             UpdatePage {
-                block: credit_block,
+                block,
                 items: credit_items,
             },
         ))
@@ -671,7 +704,9 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
     pub fn get_note_updates(&self, from: u64, to: u64) -> Result<UpdatePage<NoteOutput>> {
         let (block, v) = self.update_page(from, to, "invisi_getNoteUpdates")?;
         let rows = list_or_null(v.get("notes").ok_or(Error::Invalid("Note list required"))?)?;
-        let items = self.leaf_rows(rows, from, to, NoteOutput::parse)?;
+        let items = self.leaf_rows(rows, from, to, NoteOutput::parse, |block| {
+            self.canonical(block)
+        })?;
         self.canonical(&block)?;
         Ok(UpdatePage { block, items })
     }
@@ -682,7 +717,7 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
     ) -> Result<UpdatePage<CreditTransition>> {
         let (block, v) = self.update_page(from, to, "invisi_getCreditTransitions")?;
         let rows = list_or_null(&v)?;
-        let items = self.transitions(rows, from, to)?;
+        let items = self.transitions(rows, from, to, |block| self.canonical(block))?;
         self.canonical(&block)?;
         Ok(UpdatePage { block, items })
     }
@@ -852,6 +887,7 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
                 block.number,
                 block.number,
                 NoteOutput::parse,
+                |block| this.canonical(block),
             )
         })
     }
@@ -868,6 +904,7 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
                     block.number,
                     block.number,
                     IndexedCreditState::parse,
+                    |block| this.canonical(block),
                 )?,
                 transitions: this.transitions(
                     v["transitions"]
@@ -875,6 +912,7 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
                         .ok_or(Error::Invalid("Credit transition array required"))?,
                     block.number,
                     block.number,
+                    |block| this.canonical(block),
                 )?,
             })
         })

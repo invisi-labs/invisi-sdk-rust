@@ -159,6 +159,8 @@ fn batch_shares_evidence_but_checks_every_path_and_fences_reorgs() {
             assert_eq!(counts.roots.load(Ordering::SeqCst), 1);
             assert_eq!(counts.known.load(Ordering::SeqCst), 1);
             assert_eq!(counts.paths.load(Ordering::SeqCst), 2);
+            assert_eq!(counts.headers.load(Ordering::SeqCst), 2);
+            assert_eq!(counts.chain_ids.load(Ordering::SeqCst), 2);
         }
         assert_eq!(counts.status.load(Ordering::SeqCst), 1);
     }
@@ -181,6 +183,31 @@ fn batch_cap_rejects_before_io() {
         .get_memberships(&vec![input(); 257], &block())
         .is_err());
     assert_eq!(counts.status.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn public_history_shares_one_root_read_across_more_than_256_paths() {
+    let counts = Arc::new(Counts::default());
+    let client = ProtocolRpcClient::new(
+        Transport {
+            counts: counts.clone(),
+            tamper: false,
+            reorg: false,
+            bad_status: false,
+        },
+        Chain(counts.clone()),
+        deployment(),
+    )
+    .unwrap();
+
+    let proofs = client
+        .get_public_history_memberships(&vec![input(); 257], &block())
+        .unwrap();
+
+    assert_eq!(proofs.len(), 257);
+    assert_eq!(counts.known.load(Ordering::SeqCst), 1);
+    assert_eq!(counts.paths.load(Ordering::SeqCst), 257);
+    assert_eq!(counts.headers.load(Ordering::SeqCst), 2);
 }
 
 #[test]

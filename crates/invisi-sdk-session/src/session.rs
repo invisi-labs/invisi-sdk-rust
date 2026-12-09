@@ -175,7 +175,35 @@ impl WalletSession {
         source: Arc<dyn SessionSource>,
         namespace: impl Into<String>,
     ) -> Result<Self> {
-        let namespace = namespace.into();
+        Self::connect_inner(invisi, wallet, store, source, namespace.into(), None)
+    }
+
+    pub fn connect_with_public_history(
+        invisi: Invisi,
+        wallet: Wallet,
+        store: Arc<dyn WalletStore>,
+        source: Arc<dyn SessionSource>,
+        namespace: impl Into<String>,
+        history: Arc<crate::public_history::PublicHistory>,
+    ) -> Result<Self> {
+        Self::connect_inner(
+            invisi,
+            wallet,
+            store,
+            source,
+            namespace.into(),
+            Some(history),
+        )
+    }
+
+    fn connect_inner(
+        invisi: Invisi,
+        wallet: Wallet,
+        store: Arc<dyn WalletStore>,
+        source: Arc<dyn SessionSource>,
+        namespace: String,
+        history: Option<Arc<crate::public_history::PublicHistory>>,
+    ) -> Result<Self> {
         if namespace.is_empty() || namespace.len() > 128 || !namespace.is_ascii() {
             return Err("invalid wallet namespace".into());
         }
@@ -202,7 +230,9 @@ impl WalletSession {
             }
             session.invisi.chain.snapshot()?;
         }
-        if let Some(runtime_code_hash) = session.source.runtime_code_hash() {
+        if let Some(history) = history {
+            session = session.with_public_history(history)?;
+        } else if let Some(runtime_code_hash) = session.source.runtime_code_hash() {
             let public_scope = crate::public_history::PublicHistoryScope {
                 chain_id: context.chain_id,
                 protocol_address: sdk::word_address(context.protocol_address)?,

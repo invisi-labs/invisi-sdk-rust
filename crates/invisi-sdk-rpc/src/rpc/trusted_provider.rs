@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 /// independent chain authentication. It implements the same read traits as `EthereumChain`.
 pub struct TrustedProvider<T: RpcTransport> {
     ethereum: EthereumChain<TrustedTransport<T>>,
+    batch_calls: bool,
 }
 impl<T: RpcTransport> TrustedProvider<T> {
     pub fn new(transport: T, deployment: ProtocolDeployment) -> Result<Self> {
@@ -19,7 +20,14 @@ impl<T: RpcTransport> TrustedProvider<T> {
                 rpc: JsonRpc::new(transport),
                 deployment,
             }),
+            batch_calls: false,
         })
+    }
+
+    /// Grouping calls reveals their association to the trusted RPC service.
+    pub fn with_batched_calls(mut self) -> Self {
+        self.batch_calls = true;
+        self
     }
 }
 /// Authenticate the original full header in both historical and live reads.
@@ -312,6 +320,60 @@ impl<T: RpcTransport> CanonicalChain for TrustedProvider<T> {
                 ..
             }) => None,
             result => Some(result),
+        }
+    }
+    fn calls(
+        &self,
+        address: Address,
+        inputs: &[Vec<u8>],
+        block: &CanonicalBlock,
+    ) -> Option<Result<Vec<Vec<u8>>>> {
+        if !self.batch_calls {
+            return None;
+        }
+        if !(2..=20).contains(&inputs.len()) {
+            return Some(Err(Error::Invalid(
+                "trusted call batch must contain 2..20 calls",
+            )));
+        }
+        let at = block.number;
+        let check_anchor = || {
+            if self.block(at)? != *block {
+                return Err(Error::Invalid("trusted call batch anchor changed"));
+            }
+            Ok(())
+        };
+        if let Err(error) = check_anchor() {
+            return Some(Err(error));
+        }
+        let transport = &self.ethereum.rpc.transport;
+        let requests = inputs
+            .iter()
+            .map(|input| {
+                (
+                    "invisi_readChainState",
+                    json!([{"kind":"call","address":address,"data":format!("0x{}", hex::encode(input)),"block":format!("0x{at:x}")}]),
+                )
+            })
+            .collect::<Vec<_>>();
+        let result = transport.rpc.batch(&requests).and_then(|responses| {
+            responses
+                .iter()
+                .map(|response| {
+                    transport.validate_read(response)?;
+                    Ok(bytes(&response["data"], 0, 32 << 20)?)
+                })
+                .collect()
+        });
+        match result {
+            Err(Error::Http {
+                status: 405 | 415 | 501,
+                ..
+            }) => None,
+            result => Some(result.and_then(|values| {
+                check_anchor()?;
+                Ok(values)
+            })),
         }
     }
     fn chain_id(&self) -> Result<u64> {

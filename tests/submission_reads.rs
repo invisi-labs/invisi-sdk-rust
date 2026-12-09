@@ -151,3 +151,128 @@ fn custom_reader_has_no_implicit_fresh_nonce_or_execution_delegation() {
     assert_eq!(state.chain.calls.load(Ordering::SeqCst), 0);
     assert_eq!(state.chain.head_reads.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn trusted_inventory_batch_reads_sixteen_facts_in_three_requests() {
+    use invisi_sdk::sdk::InventoryRead;
+    use serde_json::{json, Value};
+
+    struct Transport {
+        deployment: ProtocolDeployment,
+        header: alloy_consensus::Header,
+        requests: AtomicUsize,
+        members: AtomicUsize,
+        changed: AtomicBool,
+        reorg_on_batch: bool,
+    }
+    impl Transport {
+        fn reply(&self, request: &Value) -> Value {
+            self.members.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(request["method"], "invisi_readChainState");
+            let params = &request["params"][0];
+            assert_eq!(params["block"], "0xa");
+            let mut data =
+                json!({"apiVersion":"v1","protocolVersion":"1","deployment":self.deployment});
+            if params["kind"] == "header" {
+                let mut header = self.header.clone();
+                if self.changed.load(Ordering::SeqCst) {
+                    header.timestamp += 1;
+                }
+                data["header"] = json!(header);
+                data["headerHash"] = json!(header.hash_slow());
+            } else {
+                assert_eq!(params["kind"], "call");
+                let input = params["data"].as_str().unwrap();
+                let is_spent = keccak256("isNullifierSpent(bytes32)");
+                let status = keccak256("creditStatus(address,address,uint128)");
+                let value = if input[2..10] == hex::encode(&is_spent[..4]) {
+                    u8::from(input.ends_with("01"))
+                } else {
+                    assert_eq!(input[2..10], hex::encode(&status[..4]));
+                    2
+                };
+                data["data"] = json!(format!(
+                    "0x{}",
+                    hex::encode(U256::from(value).to_be_bytes::<32>())
+                ));
+            }
+            json!({"jsonrpc":"2.0","id":request["id"],"result":data})
+        }
+    }
+    impl RpcTransport for &Transport {
+        fn send(&self, request: &Value) -> Result<Value> {
+            self.requests.fetch_add(1, Ordering::SeqCst);
+            if let Some(batch) = request.as_array() {
+                assert_eq!(batch.len(), 16);
+                let replies: Vec<_> = batch.iter().rev().map(|item| self.reply(item)).collect();
+                if self.reorg_on_batch {
+                    self.changed.store(true, Ordering::SeqCst);
+                }
+                Ok(json!(replies))
+            } else {
+                Ok(self.reply(request))
+            }
+        }
+    }
+    let deployment = reader().deployment;
+    let header = alloy_consensus::Header {
+        number: 10,
+        timestamp: 100,
+        ..Default::default()
+    };
+    let block = CanonicalBlock {
+        number: 10,
+        timestamp: 100,
+        hash: header.hash_slow(),
+        parent_hash: header.parent_hash,
+    };
+    let mut reads = (1..=15)
+        .map(|value| InventoryRead::Consumed(B256::with_last_byte(value)))
+        .collect::<Vec<_>>();
+    reads.push(InventoryRead::GrantStatus(
+        Address::with_last_byte(1),
+        Address::with_last_byte(2),
+        1,
+    ));
+
+    for reorg_on_batch in [false, true] {
+        let transport = Transport {
+            deployment: deployment.clone(),
+            header: header.clone(),
+            requests: 0.into(),
+            members: 0.into(),
+            changed: false.into(),
+            reorg_on_batch,
+        };
+        let state = RpcChainState {
+            chain: TrustedProvider::new(&transport, deployment.clone()).unwrap(),
+            deployment: deployment.clone(),
+        };
+        let baseline = reads
+            .iter()
+            .map(|read| match *read {
+                InventoryRead::Consumed(n) => state.nullifier_spent(n, &block).map(u8::from),
+                InventoryRead::GrantStatus(owner, token, id) => {
+                    state.credit_status(owner, token, id, &block)
+                }
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(transport.requests.swap(0, Ordering::SeqCst), 32);
+        assert_eq!(transport.members.swap(0, Ordering::SeqCst), 32);
+        assert!(state.inventory_at(&reads, &block).is_none());
+        assert_eq!(transport.requests.load(Ordering::SeqCst), 0);
+        let state = RpcChainState {
+            chain: state.chain.with_batched_calls(),
+            deployment: state.deployment,
+        };
+        let batch = state.inventory_at(&reads, &block).unwrap();
+        if reorg_on_batch {
+            assert!(batch.unwrap_err().contains("anchor changed"));
+        } else {
+            assert_eq!(batch.unwrap(), baseline);
+        }
+        assert_eq!(transport.requests.load(Ordering::SeqCst), 3);
+        assert_eq!(transport.members.load(Ordering::SeqCst), 18);
+    }
+}

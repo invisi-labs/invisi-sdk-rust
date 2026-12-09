@@ -6,7 +6,7 @@ use crate::{
 use alloy_primitives::{Address, B256, U256};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CoverageRange {
     pub from_block: u64,
@@ -489,6 +489,34 @@ pub struct PublicHistory {
     pub scope: PublicHistoryScope,
     source: Arc<dyn crate::session::SessionSource>,
 }
+
+fn lock_public_tasks<'a>(
+    tasks: &'a Mutex<()>,
+    cancel: &CancellationToken,
+) -> Result<MutexGuard<'a, ()>> {
+    loop {
+        cancel.check()?;
+        match tasks.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(2))
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err("public history lock poisoned".into())
+            }
+        }
+    }
+}
+
+pub(crate) struct ValidatedCoverage<'a> {
+    history: &'a PublicHistory,
+    anchor: CanonicalBlock,
+    generation: u64,
+    coverage: Vec<CoverageRange>,
+}
+
+const LIVE_COVERAGE_BATCH_SIZE: usize = 20;
+
 impl PublicHistory {
     pub fn new(
         store: Arc<PublicHistoryStore>,
@@ -512,13 +540,41 @@ impl PublicHistory {
             source,
         })
     }
+
     pub fn validate_canonical(&self) -> Result<()> {
         let state = self.snapshot()?;
         self.validate_coverage(&state.coverage)
     }
 
+    pub(crate) fn validate_scan_coverage(&self) -> Result<Option<ValidatedCoverage<'_>>> {
+        let state = self.snapshot()?;
+        let coverage_batches = state.coverage.len().div_ceil(LIVE_COVERAGE_BATCH_SIZE);
+        if coverage_batches <= 3 {
+            self.validate_coverage(&state.coverage)?;
+            return Ok(None);
+        }
+        let anchor = self.source.known_head()?;
+        self.validate_coverage(&state.coverage)?;
+        if state
+            .coverage
+            .iter()
+            .any(|range| range.block.number > anchor.number)
+        {
+            return Ok(None);
+        }
+        if self.source.block(anchor.number)? != anchor {
+            return Err("public scan observation changed during coverage validation".into());
+        }
+        Ok(Some(ValidatedCoverage {
+            history: self,
+            anchor,
+            generation: state.generation,
+            coverage: state.coverage,
+        }))
+    }
+
     fn validate_coverage(&self, coverage: &[CoverageRange]) -> Result<()> {
-        for ranges in coverage.chunks(20) {
+        for ranges in coverage.chunks(LIVE_COVERAGE_BATCH_SIZE) {
             let numbers = ranges
                 .iter()
                 .map(|range| range.block.number)
@@ -622,23 +678,36 @@ impl PublicHistory {
         to: u64,
         cancel: &CancellationToken,
     ) -> Result<(PublicHistoryPage, u64)> {
+        self.acquire_checked(from, to, cancel, None)
+    }
+
+    pub(crate) fn acquire_checked(
+        &self,
+        from: u64,
+        to: u64,
+        cancel: &CancellationToken,
+        validation: Option<&ValidatedCoverage<'_>>,
+    ) -> Result<(PublicHistoryPage, u64)> {
         cancel.check()?;
         if from < self.scope.deployment_block || to < from || to - from >= 256 {
             return Err("invalid public download range".into());
         }
-        let _guard = loop {
-            match self.store.tasks.try_lock() {
-                Ok(g) => break g,
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    cancel.check()?;
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                }
-                Err(_) => return Err("public history lock poisoned".into()),
-            }
-        };
+        let _guard = lock_public_tasks(&self.store.tasks, cancel)?;
         cancel.check()?;
         let before = self.snapshot()?;
-        self.validate_coverage(&before.coverage)?;
+        if let Some(validation) = validation.filter(|validation| {
+            std::ptr::eq(validation.history, self)
+                && before.generation == validation.generation
+                && before.coverage == validation.coverage
+                && to <= validation.anchor.number
+        }) {
+            if self.source.block(validation.anchor.number)? != validation.anchor {
+                self.validate_coverage(&before.coverage)?;
+                return Err("public scan observation changed before acquisition".into());
+            }
+        } else {
+            self.validate_coverage(&before.coverage)?;
+        }
         let mut receipts = std::collections::BTreeMap::new();
         let mut headers = vec![];
         let mut memberships = vec![];
@@ -1014,6 +1083,9 @@ mod parallel_header_tests {
         fn indexed_head(&self) -> Result<CanonicalBlock> {
             self.block(115)
         }
+        fn known_head(&self) -> Result<CanonicalBlock> {
+            self.block(1000)
+        }
         fn block(&self, n: u64) -> Result<CanonicalBlock> {
             let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.peak.fetch_max(active, Ordering::SeqCst);
@@ -1024,16 +1096,16 @@ mod parallel_header_tests {
             }
             Ok(CanonicalBlock {
                 number: n,
-                hash: B256::with_last_byte(if self.reorg.load(Ordering::SeqCst) {
-                    200
+                hash: B256::from(U256::from(if self.reorg.load(Ordering::SeqCst) {
+                    100_000 + n
                 } else {
-                    n as u8
-                }),
-                parent_hash: B256::with_last_byte(if self.broken && n == 108 {
+                    n
+                })),
+                parent_hash: B256::from(U256::from(if self.broken && n == 108 {
                     99
                 } else {
-                    (n - 1) as u8
-                }),
+                    n - 1
+                })),
                 timestamp: n,
             })
         }
@@ -1045,7 +1117,7 @@ mod parallel_header_tests {
                     .iter()
                     .map(|n| {
                         let mut block = self.block(*n)?;
-                        block.hash = B256::with_last_byte(*n as u8);
+                        block.hash = B256::from(U256::from(*n));
                         Ok(block)
                     })
                     .collect();
@@ -1053,6 +1125,12 @@ mod parallel_header_tests {
                     cancel.cancel();
                 }
                 result
+            })
+        }
+        fn canonical_blocks(&self, numbers: &[u64]) -> Option<Result<Vec<CanonicalBlock>>> {
+            self.batch.then(|| {
+                self.batch_calls.fetch_add(1, Ordering::SeqCst);
+                numbers.iter().map(|n| self.block(*n)).collect()
             })
         }
         fn discover(&self, _: u64, _: u64) -> Result<Vec<B256>> {
@@ -1165,6 +1243,86 @@ mod parallel_header_tests {
         );
         let state = history.snapshot().unwrap();
         assert!(state.pages.is_empty() && state.coverage.is_empty());
+    }
+
+    #[test]
+    fn scan_coverage_reuses_only_the_same_live_snapshot() {
+        let run = |mode: &str| {
+            let source = Arc::new(Source {
+                active: AtomicUsize::new(0),
+                peak: AtomicUsize::new(0),
+                broken: false,
+                failed: false,
+                batch: true,
+                batch_cancel: None,
+                batch_calls: AtomicUsize::new(0),
+                reorg: Default::default(),
+            });
+            let store = Arc::new(
+                PublicHistoryStore::new(
+                    Arc::new(MemoryAtomicRecords::default()),
+                    Retention::default(),
+                )
+                .unwrap(),
+            );
+            let scope = PublicHistoryScope {
+                chain_id: 97,
+                protocol_address: Address::with_last_byte(1),
+                runtime_code_hash: B256::with_last_byte(42),
+                deployment_block: 100,
+            };
+            for n in (100..240).step_by(2) {
+                let block = source.block(n).unwrap();
+                store
+                    .append(
+                        &scope,
+                        PublicHistoryPage {
+                            from_block: n,
+                            headers: vec![block.clone()],
+                            block,
+                            receipts: vec![],
+                            verified_positions: vec![],
+                            memberships: vec![],
+                        },
+                        1,
+                    )
+                    .unwrap();
+            }
+            let history = PublicHistory::new(store, scope, source.clone()).unwrap();
+            let token = if mode == "baseline" {
+                history.validate_canonical().unwrap();
+                None
+            } else {
+                Some(history.validate_scan_coverage().unwrap().unwrap())
+            };
+            if mode == "changed-coverage" {
+                history
+                    .acquire(241, 241, &CancellationToken::default())
+                    .unwrap();
+                source.batch_calls.store(4, Ordering::SeqCst);
+            }
+            if mode == "reorg" {
+                source.reorg.store(true, Ordering::SeqCst);
+            }
+            let result =
+                history.acquire_checked(300, 555, &CancellationToken::default(), token.as_ref());
+            if mode == "reorg" {
+                assert!(result.is_err());
+                let state = history.snapshot().unwrap();
+                assert_eq!(state.generation, 2);
+                assert!(state.coverage.is_empty());
+                return None;
+            }
+            let (page, _) = result.unwrap();
+            assert_eq!(page.headers.len(), 256);
+            Some((page.headers, source.batch_calls.load(Ordering::SeqCst)))
+        };
+        let (baseline, before) = run("baseline").unwrap();
+        let (improved, after) = run("reuse").unwrap();
+        assert_eq!(baseline, improved);
+        assert_eq!((before, after), (9, 5));
+        assert_eq!(run("changed-coverage").unwrap().1, before);
+        assert!(run("reorg").is_none());
     }
 
     #[test]

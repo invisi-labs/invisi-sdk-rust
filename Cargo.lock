@@ -2109,6 +2109,7 @@ name = "invisi-sdk"
 version = "1.3.9"
 dependencies = [
  "aes-gcm",
+ "alloy-consensus",
  "alloy-primitives",
  "alloy-sol-types",
  "base64 0.22.1",

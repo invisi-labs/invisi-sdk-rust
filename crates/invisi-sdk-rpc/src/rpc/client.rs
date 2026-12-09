@@ -25,6 +25,15 @@ pub trait CanonicalChain: Send + Sync {
         false
     }
 
+    /// Optional ordered batch bound to the full canonical anchor before and after the reads.
+    fn calls(
+        &self,
+        _address: Address,
+        _inputs: &[Vec<u8>],
+        _block: &CanonicalBlock,
+    ) -> Option<Result<Vec<Vec<u8>>>> {
+        None
+    }
     fn block_by_tag(&self, _tag: FinalityTag) -> Result<Option<CanonicalBlock>> {
         Err(Error::FinalityUnsupported)
     }

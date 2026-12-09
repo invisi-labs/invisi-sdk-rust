@@ -2152,15 +2152,14 @@ fn shared_public_history_second_account_reuses_receipts_and_private_coverage_is_
         .unwrap();
     assert_eq!(h.source.receipt_reads.load(Ordering::SeqCst), 1);
     let updates = h.source.discovery_reads.load(Ordering::SeqCst);
-    let b = WalletSession::connect(
+    let b = WalletSession::connect_with_public_history(
         Invisi::new(h.chain.clone()),
         wallet(2),
         Arc::new(MemoryWalletStore::default()),
         h.source.clone(),
         "b",
+        history,
     )
-    .unwrap()
-    .with_public_history(history)
     .unwrap();
     assert!(b.snapshot().unwrap().discovery_ranges.is_empty());
     b.scan(

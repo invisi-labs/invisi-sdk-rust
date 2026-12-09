@@ -1,10 +1,12 @@
 use super::*;
 use crate::{
     protocol::{self, InvisiCore as P},
+    public_history::CancellationToken,
     rpc::{
         self, CanonicalHead, CanonicalReceipt, CanonicalTransaction, ChainReceipts,
         ChainTransactions, Membership, MembershipInput, ProtocolRpcClient, RpcTransport,
     },
+    sdk::InventoryRead,
 };
 use std::{collections::BTreeSet, sync::Mutex};
 
@@ -257,75 +259,84 @@ enum ApplyState {
 }
 // Values are scoped to one numeric block and hash, and this object never outlives
 // a scan/replay call. Canonical fences deliberately bypass these read caches.
+
 struct ScanReadSnapshot {
     block: CanonicalBlock,
-    consumed: Mutex<BTreeMap<B256, bool>>,
-    revoked: Mutex<BTreeMap<(Address, Address, u128), u8>>,
+    inventory: Mutex<BTreeMap<InventoryRead, u8>>,
 }
 impl ScanReadSnapshot {
     fn new(block: CanonicalBlock) -> Self {
         Self {
             block,
-            consumed: Mutex::new(BTreeMap::new()),
-            revoked: Mutex::new(BTreeMap::new()),
+            inventory: Mutex::new(BTreeMap::new()),
         }
     }
-    fn consumed(&self, session: &WalletSession, nullifier: B256) -> Result<bool> {
-        let values = self
-            .consumed
-            .lock()
-            .map_err(|_| "scan consumption cache poisoned")?;
-        if let Some(value) = values.get(&nullifier) {
-            return Ok(*value);
-        }
-        drop(values);
-        let value = session
-            .invisi
-            .chain
-            .nullifier_spent(nullifier, &self.block)?;
-        let mut values = self
-            .consumed
-            .lock()
-            .map_err(|_| "scan consumption cache poisoned")?;
-        if values.len() < 8192 {
-            values.insert(nullifier, value);
-        }
-        Ok(value)
-    }
-    fn revoked(
+
+    fn inventory(
         &self,
         session: &WalletSession,
-        owner: Address,
-        token: Address,
-        grant_id: u128,
-    ) -> Result<u8> {
-        let values = self
-            .revoked
+        requests: &BTreeSet<InventoryRead>,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<BTreeMap<InventoryRead, u8>> {
+        let cache = self
+            .inventory
             .lock()
-            .map_err(|_| "scan revocation cache poisoned")?;
-        let key = (owner, token, grant_id);
-        if let Some(value) = values.get(&key) {
-            return Ok(*value);
+            .map_err(|_| "scan inventory cache poisoned")?;
+        let mut values = BTreeMap::new();
+        let mut missing = Vec::new();
+        for request in requests {
+            if let Some(value) = cache.get(request) {
+                values.insert(*request, *value);
+            } else {
+                missing.push(*request);
+            }
         }
-        drop(values);
-        let value = session
-            .invisi
-            .chain
-            .credit_status(owner, token, grant_id, &self.block)?;
-        let mut values = self
-            .revoked
+        drop(cache);
+
+        let chain = &session.invisi.chain;
+        let check = || cancel.map_or(Ok(()), CancellationToken::check);
+        let mut remaining = missing.as_slice();
+        while !remaining.is_empty() {
+            check()?;
+            let batch = &remaining[..remaining.len().min(20)];
+            if batch.len() > 1 {
+                if let Some(replies) = chain.inventory_at(batch, &self.block) {
+                    let replies = replies?;
+                    if replies.len() != batch.len() {
+                        return Err("inventory read batch count mismatch".into());
+                    }
+                    values.extend(batch.iter().copied().zip(replies));
+                    remaining = &remaining[batch.len()..];
+                    continue;
+                }
+            }
+            let replies = bounded_reads(remaining, &|request| {
+                check()?;
+                match *request {
+                    InventoryRead::Consumed(n) => {
+                        chain.nullifier_spent(n, &self.block).map(u8::from)
+                    }
+                    InventoryRead::GrantStatus(o, t, id) => {
+                        chain.credit_status(o, t, id, &self.block)
+                    }
+                }
+            })?;
+            values.extend(remaining.iter().copied().zip(replies));
+            break;
+        }
+        check()?;
+        let mut cache = self
+            .inventory
             .lock()
-            .map_err(|_| "scan revocation cache poisoned")?;
-        if values.len() < 8192 {
-            values.insert(key, value);
+            .map_err(|_| "scan inventory cache poisoned")?;
+        for request in missing {
+            if cache.len() >= 8192 {
+                break;
+            }
+            cache.insert(request, values[&request]);
         }
-        Ok(value)
+        Ok(values)
     }
-}
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum InventoryRead {
-    Consumed(B256),
-    GrantStatus(Address, Address, u128),
 }
 
 // Synchronous provider traits are Send + Sync. Scoped workers borrow them safely,
@@ -388,7 +399,7 @@ impl std::fmt::Debug for PendingWalletRefresh {
 impl WalletSession {
     pub fn refresh(&self, options: RefreshOptions) -> Result<PendingWalletRefresh> {
         let head = self.source.indexed_head()?;
-        self.refresh_at_head(options, &head)
+        self.refresh_at_head(options, &head, None)
     }
     /// Refresh inventory with optional transaction material preloading.
     /// The original `refresh` API continues to retain offline preparation material.
@@ -407,6 +418,7 @@ impl WalletSession {
         &self,
         options: RefreshOptions,
         head: &CanonicalBlock,
+        validation: Option<&crate::public_history::ValidatedCoverage<'_>>,
     ) -> Result<PendingWalletRefresh> {
         let mut base = self.snapshot()?;
         if let Some(history) = &self.public_history {
@@ -457,10 +469,11 @@ impl WalletSession {
             let mut start = options.from_block;
             loop {
                 let end = start.saturating_add(options.page_size.min(256) - 1).min(to);
-                let (page, acquired_generation) = history.acquire(
+                let (page, acquired_generation) = history.acquire_checked(
                     start,
                     end,
                     &crate::public_history::CancellationToken::default(),
+                    validation,
                 )?;
                 if generation.is_some_and(|g| g != acquired_generation) {
                     return Err("public history generation changed during acquisition".into());
@@ -1074,17 +1087,7 @@ impl PendingWalletRefresh {
                     n.grant_id,
                 ));
             }
-            let requests = requests.into_iter().collect::<Vec<_>>();
-            let values = bounded_reads(&requests, &|request| {
-                if let Some(token) = &self.cancellation {
-                    token.check()?;
-                }
-                match *request {
-                    InventoryRead::Consumed(n) => reads.consumed(session, n).map(u8::from),
-                    InventoryRead::GrantStatus(o, t, id) => reads.revoked(session, o, t, id),
-                }
-            })?;
-            let values = requests.into_iter().zip(values).collect::<BTreeMap<_, _>>();
+            let values = reads.inventory(session, &requests, self.cancellation.as_ref())?;
             for note in next.notes.values_mut() {
                 note.spent = values[&InventoryRead::Consumed(note.nullifier)] != 0;
             }
@@ -1504,14 +1507,16 @@ impl WalletSession {
     ) -> Result<RefreshResult> {
         cancel.check()?;
         self.fence_public_history()?;
-        if !options.offline {
-            if let Some(history) = &self.public_history {
-                if let Err(error) = history.validate_canonical() {
+        let validation = match (&self.public_history, options.offline) {
+            (Some(history), false) => match history.validate_scan_coverage() {
+                Ok(validation) => validation,
+                Err(error) => {
                     self.fence_public_history()?;
                     return Err(error);
                 }
-            }
-        }
+            },
+            _ => None,
+        };
         if options.page_size == 0 || options.page_size > 256 {
             return Err("scan page size must be 1..256".into());
         }
@@ -1636,7 +1641,7 @@ impl WalletSession {
                 pending.memberships = page.memberships;
                 pending
             } else {
-                self.refresh_at_head(settings, &indexed)?
+                self.refresh_at_head(settings, &indexed, validation.as_ref())?
             };
             pending.cancellation = Some(cancel.clone());
             pending.read_snapshot = read_snapshot.clone();
@@ -1756,6 +1761,7 @@ impl WalletSession {
                     reset: false,
                 },
                 indexed,
+                None,
             )?;
             pending.candidates.clear();
             pending.completion = Some(vec![]);

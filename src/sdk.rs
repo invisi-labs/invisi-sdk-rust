@@ -705,6 +705,12 @@ impl SubmissionNetworkBinding {
         Ok(())
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum InventoryRead {
+    Consumed(B256),
+    GrantStatus(Address, Address, u128),
+}
+
 pub trait ChainState: Send + Sync {
     /// Retire an optional initialized lifetime; custom readers have no receipt.
     fn invalidate_initialization(&self) {}
@@ -789,6 +795,13 @@ pub trait ChainState: Send + Sync {
         grant_id: u128,
         block: &CanonicalBlock,
     ) -> Result<u8>;
+    fn inventory_at(
+        &self,
+        _reads: &[InventoryRead],
+        _block: &CanonicalBlock,
+    ) -> Option<Result<Vec<u8>>> {
+        None
+    }
     fn token_balance_allowance(
         &self,
         owner: Address,
@@ -834,13 +847,16 @@ impl<C: CanonicalHead> RpcChainState<C> {
         args: &[U256],
         block: &CanonicalBlock,
     ) -> Result<Vec<u8>> {
+        self.chain
+            .call(address, &Self::call_data(signature, args), block.number)
+            .map_err(|e| e.to_string())
+    }
+    fn call_data(signature: &str, args: &[U256]) -> Vec<u8> {
         let mut bytes = keccak256(signature.as_bytes()).as_slice()[..4].to_vec();
         for arg in args {
             bytes.extend_from_slice(&arg.to_be_bytes::<32>());
         }
-        self.chain
-            .call(address, &bytes, block.number)
-            .map_err(|e| e.to_string())
+        bytes
     }
     fn uint_read(
         &self,
@@ -977,6 +993,66 @@ impl<C: CanonicalHead> ChainState for RpcChainState<C> {
         }
         self.canonical(b)?;
         Ok(status.to::<u8>())
+    }
+    fn inventory_at(
+        &self,
+        reads: &[InventoryRead],
+        block: &CanonicalBlock,
+    ) -> Option<Result<Vec<u8>>> {
+        if reads.len() <= 1 {
+            return None;
+        }
+        if reads.len() > 20 {
+            return Some(Err("inventory read batch exceeds 20".into()));
+        }
+        let mut inputs = Vec::with_capacity(reads.len());
+        for read in reads {
+            let input = match *read {
+                InventoryRead::Consumed(nullifier) => Self::call_data(
+                    "isNullifierSpent(bytes32)",
+                    &[U256::from_be_slice(nullifier.as_slice())],
+                ),
+                InventoryRead::GrantStatus(owner, token, grant_id) => {
+                    if grant_id == 0 {
+                        return Some(Err("positive grant ID required".into()));
+                    }
+                    Self::call_data(
+                        "creditStatus(address,address,uint128)",
+                        &[
+                            address_word(owner),
+                            address_word(token),
+                            U256::from(grant_id),
+                        ],
+                    )
+                }
+            };
+            inputs.push(input);
+        }
+        let result = self
+            .chain
+            .calls(self.deployment.protocol.address, &inputs, block)?;
+        Some((|| {
+            let values = result.map_err(|error| error.to_string())?;
+            if values.len() != reads.len() {
+                return Err("inventory read batch count mismatch".into());
+            }
+            let mut decoded = Vec::with_capacity(reads.len());
+            for (read, value) in reads.iter().zip(values) {
+                if value.len() != 32 {
+                    return Err("invalid contract read width".into());
+                }
+                let value = U256::from_be_slice(&value);
+                let max: u8 = match read {
+                    InventoryRead::Consumed(_) => 1,
+                    InventoryRead::GrantStatus(..) => 2,
+                };
+                if value > U256::from(max) {
+                    return Err("invalid inventory read value".into());
+                }
+                decoded.push(value.to::<u8>());
+            }
+            Ok(decoded)
+        })())
     }
     fn token_balance_allowance(
         &self,

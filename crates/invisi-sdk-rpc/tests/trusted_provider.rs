@@ -139,6 +139,71 @@ fn trusted_reads_bind_header_number_hash_and_receipts() {
         .is_err());
 }
 
+#[test]
+fn trusted_indexed_head_uses_one_latest_read_and_validates_the_numbered_response() {
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct IndexFacts {
+        facts: Facts,
+        requests: Arc<Mutex<Vec<String>>>,
+        wrong_chain_at_height: bool,
+    }
+
+    impl RpcTransport for IndexFacts {
+        fn send(&self, request: &Value) -> Result<Value> {
+            if request["method"] == "invisi_getStatus" {
+                self.requests.lock().unwrap().push("status".into());
+                let header = self.facts.header();
+                let head = CanonicalBlock {
+                    number: header.number,
+                    hash: header.hash_slow(),
+                    parent_hash: header.parent_hash,
+                    timestamp: header.timestamp,
+                };
+                return Ok(json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                    "apiVersion":"v1","protocolVersion":"1",
+                    "deployment":self.facts.deployment,"indexedHead":head
+                }}));
+            }
+            let block = request["params"][0]["block"].as_str().unwrap();
+            self.requests.lock().unwrap().push(block.into());
+            let mut response = self.facts.send(request)?;
+            if self.wrong_chain_at_height && block == "0xa" {
+                response["result"]["deployment"]["chainId"] = json!("1");
+            }
+            Ok(response)
+        }
+    }
+
+    for wrong_chain_at_height in [false, true] {
+        let transport = IndexFacts {
+            facts: facts(""),
+            requests: Arc::default(),
+            wrong_chain_at_height,
+        };
+        let deployment = transport.facts.deployment.clone();
+        let provider = TrustedProvider::new(transport.clone(), deployment.clone()).unwrap();
+        let client = ProtocolRpcClient::new(transport.clone(), provider, deployment).unwrap();
+        let result = client.get_indexed_head();
+        if wrong_chain_at_height {
+            assert!(matches!(
+                result,
+                Err(Error::Invalid("trusted deployment or version mismatch"))
+            ));
+        } else {
+            assert_eq!(
+                result.unwrap().unwrap().hash,
+                transport.facts.header().hash_slow()
+            );
+        }
+        assert_eq!(
+            *transport.requests.lock().unwrap(),
+            ["latest", "status", "0xa"]
+        );
+    }
+}
+
 fn signed_transaction() -> Value {
     use alloy_eips::eip2718::Encodable2718;
     let mut tx = json!({"type":"0x2","chainId":"0x7a69","nonce":"0x1","gas":"0x5208","maxFeePerGas":"0xa","maxPriorityFeePerGas":"0x1","to":Address::with_last_byte(2),"value":"0x0","input":"0x","accessList":[],"yParity":"0x0","r":"0x1","s":"0x2","hash":B256::ZERO});

@@ -691,50 +691,53 @@ impl PublicHistory {
                 verified_positions: vec![],
                 memberships: vec![],
             };
-            let hashes = self
-                .source
-                .discover(cursor, end)?
-                .into_iter()
-                .collect::<std::collections::BTreeSet<_>>();
-            let mut membership_inputs = Vec::new();
-            for hash in hashes {
-                let receipt = self
-                    .source
-                    .receipt(hash)?
-                    .ok_or("missing canonical public receipt")?;
-                if receipt.transaction_hash != hash
-                    || !receipt.success
-                    || receipt.block.number < cursor
-                    || receipt.block.number > end
-                    || !page.headers.contains(&receipt.block)
-                {
-                    return Err("public receipt canonical binding mismatch".into());
-                }
-                let outputs = crate::protocol::decode_receipt_outputs_with_context(
-                    crate::note::ProtocolContext {
-                        chain_id: self.scope.chain_id,
-                        protocol_address: crate::sdk::address_word(self.scope.protocol_address),
-                    },
-                    &receipt,
-                )?;
-                membership_inputs.extend(
-                    outputs
-                        .notes
-                        .iter()
-                        .map(|value| &value.leaf)
-                        .chain(outputs.credits.iter().map(|value| &value.leaf))
-                        .map(|leaf| crate::rpc::MembershipInput {
-                            tree_id: leaf.tree_id,
-                            leaf_index: leaf.leaf_index,
-                            commitment: leaf.commitment,
-                            root: None,
-                        }),
-                );
-                page.receipts.push(receipt);
-            }
-            let proofs = self
-                .source
-                .public_history_memberships(&membership_inputs, &page.block)?;
+            let (membership_inputs, proofs) =
+                self.source
+                    .verify_public_history_page(cursor, &page.block, &mut |hashes| {
+                        let mut membership_inputs = Vec::new();
+                        for hash in hashes
+                            .iter()
+                            .copied()
+                            .collect::<std::collections::BTreeSet<_>>()
+                        {
+                            let receipt = self
+                                .source
+                                .receipt(hash)?
+                                .ok_or("missing canonical public receipt")?;
+                            if receipt.transaction_hash != hash
+                                || !receipt.success
+                                || receipt.block.number < cursor
+                                || receipt.block.number > end
+                                || !page.headers.contains(&receipt.block)
+                            {
+                                return Err("public receipt canonical binding mismatch".into());
+                            }
+                            let outputs = crate::protocol::decode_receipt_outputs_with_context(
+                                crate::note::ProtocolContext {
+                                    chain_id: self.scope.chain_id,
+                                    protocol_address: crate::sdk::address_word(
+                                        self.scope.protocol_address,
+                                    ),
+                                },
+                                &receipt,
+                            )?;
+                            membership_inputs.extend(
+                                outputs
+                                    .notes
+                                    .iter()
+                                    .map(|value| &value.leaf)
+                                    .chain(outputs.credits.iter().map(|value| &value.leaf))
+                                    .map(|leaf| crate::rpc::MembershipInput {
+                                        tree_id: leaf.tree_id,
+                                        leaf_index: leaf.leaf_index,
+                                        commitment: leaf.commitment,
+                                        root: None,
+                                    }),
+                            );
+                            page.receipts.push(receipt);
+                        }
+                        Ok(membership_inputs)
+                    })?;
             if proofs.len() != membership_inputs.len() {
                 return Err("incomplete public membership batch".into());
             }

@@ -118,6 +118,29 @@ impl CanonicalChain for BatchChain {
 }
 
 #[test]
+fn indexed_head_keeps_the_second_identity_read_for_unpinned_providers() {
+    let rpc = ProtocolRpcClient::new(
+        Transport {
+            reads: Arc::new(AtomicUsize::new(0)),
+            wrong_anchor: false,
+        },
+        BatchChain {
+            wrong_chain_at_exit: true,
+            ..Default::default()
+        },
+        deployment(),
+    )
+    .unwrap();
+
+    assert!(matches!(
+        rpc.get_indexed_head(),
+        Err(Error::Invalid("provider chain mismatch"))
+    ));
+    assert_eq!(rpc.chain.identity_reads.load(Ordering::SeqCst), 2);
+    assert_eq!(rpc.chain.block_reads.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn history_reuses_one_opening_anchor_but_rejects_chain_change_or_reorg_at_exit() {
     for (reorg_at_exit, wrong_chain_at_exit) in [(false, false), (true, false), (false, true)] {
         let client = ProtocolRpcClient::new(

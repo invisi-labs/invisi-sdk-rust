@@ -34,9 +34,14 @@ struct Counts {
     headers: AtomicUsize,
     chain_ids: AtomicUsize,
     reorg: AtomicBool,
+    trusted_deployment: AtomicBool,
 }
 struct Chain(Arc<Counts>);
 impl CanonicalChain for Chain {
+    fn validates_deployment_on_block_read(&self, pins: &ProtocolDeployment) -> bool {
+        self.0.trusted_deployment.load(Ordering::SeqCst) && *pins == deployment()
+    }
+
     fn block_by_tag(&self, _: FinalityTag) -> Result<Option<CanonicalBlock>> {
         panic!("membership and indexed-head queries must not request finality tags");
     }
@@ -101,6 +106,8 @@ impl RpcTransport for Transport {
                     "finality":{"latest":head,"safe":head,"finalized":head},
                 })
             }
+            "invisi_getNoteUpdates" => json!({"blockHash":block().hash,"notes":[]}),
+            "invisi_getCreditTransitions" => json!([]),
             "invisi_getRoots" => {
                 self.counts.roots.fetch_add(1, Ordering::SeqCst);
                 json!([anchor()])
@@ -165,6 +172,46 @@ fn batch_shares_evidence_but_checks_every_path_and_fences_reorgs() {
         assert_eq!(counts.status.load(Ordering::SeqCst), 1);
     }
 }
+#[test]
+fn discovery_status_reuse_is_page_local_and_keeps_path_and_reorg_checks() {
+    for (trusted, tamper, reorg) in [
+        (true, false, false),
+        (false, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let counts = Arc::new(Counts::default());
+        counts.trusted_deployment.store(trusted, Ordering::SeqCst);
+        let client = ProtocolRpcClient::new(
+            Transport {
+                counts: counts.clone(),
+                tamper,
+                reorg,
+                bad_status: false,
+            },
+            Chain(counts.clone()),
+            deployment(),
+        )
+        .unwrap();
+        let discovery = client.discover_public_history(1, 10).unwrap();
+        let proofs = discovery.memberships(&[input(), input()], &block());
+        assert_eq!(proofs.is_err(), tamper || reorg);
+        assert_eq!(counts.paths.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            counts.status.load(Ordering::SeqCst),
+            if trusted { 1 } else { 2 }
+        );
+        if !tamper && !reorg {
+            assert_eq!(proofs.unwrap().len(), 2);
+            client.discover_public_history(1, 10).unwrap();
+            assert_eq!(
+                counts.status.load(Ordering::SeqCst),
+                if trusted { 2 } else { 3 }
+            );
+        }
+    }
+}
+
 #[test]
 fn batch_cap_rejects_before_io() {
     let counts = Arc::new(Counts::default());

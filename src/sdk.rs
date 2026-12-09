@@ -758,6 +758,13 @@ pub trait ChainState: Send + Sync {
 
     fn context(&self) -> ProtocolContext;
     fn snapshot(&self) -> Result<CanonicalBlock>;
+    /// Obtain a fresh chain snapshot with a canonical block check on the same reader.
+    fn canonical_snapshot(&self) -> Result<CanonicalBlock> {
+        let block = self.snapshot()?;
+        self.canonical(&block)?;
+        Ok(block)
+    }
+
     /// Chain time for renewing a first-send quote before freezing its journal.
     /// This metadata never authorizes submission; the final live gate must still
     /// capture and validate its own snapshot after persistence.
@@ -891,6 +898,10 @@ impl<C: CanonicalHead> ChainState for RpcChainState<C> {
         self.canonical(&block)?;
         Ok(block)
     }
+    fn canonical_snapshot(&self) -> Result<CanonicalBlock> {
+        self.snapshot()
+    }
+
     fn submission_timestamp(&self) -> Result<u64> {
         let block = match self.chain.block_by_tag(crate::rpc::FinalityTag::Latest) {
             Ok(Some(block)) => block,

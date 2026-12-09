@@ -4,7 +4,7 @@ use alloy_primitives::{keccak256, Address, B256, U256};
 use alloy_sol_types::SolCall;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::collections::{btree_map::Entry, BTreeMap};
+use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 
 pub trait CanonicalChain: Send + Sync {
     /// Optional unpinned latest-state read; custom readers preserve legacy snapshots.
@@ -20,6 +20,11 @@ pub trait CanonicalChain: Send + Sync {
     fn canonical_blocks(&self, _numbers: &[u64]) -> Option<Result<Vec<CanonicalBlock>>> {
         None
     }
+    /// Whether live block reads authenticate these exact deployment pins.
+    fn validates_deployment_on_block_read(&self, _deployment: &ProtocolDeployment) -> bool {
+        false
+    }
+
     fn block_by_tag(&self, _tag: FinalityTag) -> Result<Option<CanonicalBlock>> {
         Err(Error::FinalityUnsupported)
     }
@@ -184,6 +189,31 @@ pub struct ProtocolRpcClient<T: RpcTransport, C: CanonicalChain> {
     pub chain: C,
     deployment: ProtocolDeployment,
 }
+pub struct PublicHistoryDiscovery<'a, T: RpcTransport, C: CanonicalChain> {
+    client: &'a ProtocolRpcClient<T, C>,
+    transactions: Vec<B256>,
+    block: CanonicalBlock,
+    indexed_head: Option<CanonicalBlock>,
+}
+
+impl<T: RpcTransport, C: CanonicalChain> PublicHistoryDiscovery<'_, T, C> {
+    pub fn transaction_hashes(&self) -> &[B256] {
+        &self.transactions
+    }
+
+    pub fn memberships(
+        self,
+        inputs: &[MembershipInput],
+        block: &CanonicalBlock,
+    ) -> Result<Vec<Membership>> {
+        if self.block != *block {
+            return Err(Error::Invalid("public history discovery block mismatch"));
+        }
+        self.client
+            .public_memberships_at(inputs, block, self.indexed_head)
+    }
+}
+
 impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
     pub fn new(transport: T, chain: C, deployment: ProtocolDeployment) -> Result<Self> {
         deployment.validate()?;
@@ -280,7 +310,13 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
     pub fn get_indexed_head(&self) -> Result<Option<CanonicalBlock>> {
         let head = self.read_status_metadata(false)?.indexed_head;
         if let Some(block) = &head {
-            self.canonical(block)?;
+            if !self
+                .chain
+                .validates_deployment_on_block_read(&self.deployment)
+            {
+                self.check_chain_id()?;
+            }
+            self.check_canonical_block(block)?;
         }
         Ok(head)
     }
@@ -362,6 +398,15 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
         inputs: &[MembershipInput],
         block: &CanonicalBlock,
     ) -> Result<Vec<Membership>> {
+        self.public_memberships_at(inputs, block, None)
+    }
+
+    fn public_memberships_at(
+        &self,
+        inputs: &[MembershipInput],
+        block: &CanonicalBlock,
+        indexed_head: Option<CanonicalBlock>,
+    ) -> Result<Vec<Membership>> {
         if inputs.is_empty() {
             return Ok(Vec::new());
         }
@@ -391,9 +436,12 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
         if block.number < self.deployment.protocol.from_block {
             return Err(Error::Invalid("membership predates deployment"));
         }
-        let status = self.read_status_metadata(false)?;
+        let indexed_head = match indexed_head {
+            Some(head) => Some(head),
+            None => self.read_status_metadata(false)?.indexed_head,
+        };
         let mut anchors = BTreeMap::new();
-        if let Some(head) = &status.indexed_head {
+        if let Some(head) = &indexed_head {
             self.observe_block(&mut anchors, head)?;
         }
         self.observe_block(&mut anchors, block)?;
@@ -674,7 +722,48 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
     ) -> Result<(UpdatePage<NoteOutput>, UpdatePage<CreditTransition>)> {
         self.validate_update_range(from, to)?;
         let status = self.read_status_metadata(false)?;
-        let block = self.update_block(to, &status)?;
+        self.history_updates_at(from, to, &status)
+    }
+
+    pub fn discover_public_history(
+        &self,
+        from: u64,
+        to: u64,
+    ) -> Result<PublicHistoryDiscovery<'_, T, C>> {
+        self.validate_update_range(from, to)?;
+        let status = self.read_status_metadata(false)?;
+        let (notes, credits) = self.history_updates_at(from, to, &status)?;
+        let transactions = notes
+            .items
+            .into_iter()
+            .map(|v| v.leaf.transaction_hash)
+            .chain(credits.items.into_iter().map(|v| v.transaction_hash))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let indexed_head = if self
+            .chain
+            .validates_deployment_on_block_read(&self.deployment)
+        {
+            status.indexed_head
+        } else {
+            None
+        };
+        Ok(PublicHistoryDiscovery {
+            client: self,
+            transactions,
+            block: notes.block,
+            indexed_head,
+        })
+    }
+
+    fn history_updates_at(
+        &self,
+        from: u64,
+        to: u64,
+        status: &ProtocolStatus,
+    ) -> Result<(UpdatePage<NoteOutput>, UpdatePage<CreditTransition>)> {
+        let block = self.update_block(to, status)?;
         let mut observed = BTreeMap::from([(to, block.clone())]);
         let notes = self.updates_at(from, &block, "invisi_getNoteUpdates")?;
         let credits = self.updates_at(from, &block, "invisi_getCreditTransitions")?;

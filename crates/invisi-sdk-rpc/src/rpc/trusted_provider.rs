@@ -214,6 +214,10 @@ impl<T: RpcTransport> RpcTransport for TrustedTransport<T> {
     }
 }
 impl<T: RpcTransport> CanonicalChain for TrustedProvider<T> {
+    fn validates_deployment_on_block_read(&self, deployment: &ProtocolDeployment) -> bool {
+        &self.ethereum.rpc.transport.deployment == deployment
+    }
+
     fn latest_call(&self, address: Address, data: &[u8]) -> Option<Result<Vec<u8>>> {
         self.ethereum.latest_call(address, data)
     }

@@ -74,6 +74,17 @@ pub trait SessionSource: Send + Sync {
         }
         Ok(paths)
     }
+    fn verify_public_history_page(
+        &self,
+        from: u64,
+        block: &CanonicalBlock,
+        collect_inputs: &mut dyn FnMut(&[B256]) -> Result<Vec<MembershipInput>>,
+    ) -> Result<(Vec<MembershipInput>, Vec<Membership>)> {
+        let hashes = self.discover(from, block.number)?;
+        let inputs = collect_inputs(&hashes)?;
+        let proofs = self.public_history_memberships(&inputs, block)?;
+        Ok((inputs, proofs))
+    }
     fn known_root(&self, _tree: u64, _root: B256, _block: &CanonicalBlock) -> Result<bool> {
         Err("shared public proofs require canonical root verification".into())
     }
@@ -178,6 +189,21 @@ impl<T: RpcTransport, C: CanonicalHead + ChainReceipts + ChainTransactions> Sess
     ) -> Result<Vec<Membership>> {
         self.get_public_history_memberships(inputs, block)
             .map_err(|e| e.to_string())
+    }
+    fn verify_public_history_page(
+        &self,
+        from: u64,
+        block: &CanonicalBlock,
+        collect_inputs: &mut dyn FnMut(&[B256]) -> Result<Vec<MembershipInput>>,
+    ) -> Result<(Vec<MembershipInput>, Vec<Membership>)> {
+        let discovery = self
+            .discover_public_history(from, block.number)
+            .map_err(|e| e.to_string())?;
+        let inputs = collect_inputs(discovery.transaction_hashes())?;
+        let proofs = discovery
+            .memberships(&inputs, block)
+            .map_err(|e| e.to_string())?;
+        Ok((inputs, proofs))
     }
     fn membership(&self, input: &MembershipInput, block: &CanonicalBlock) -> Result<Membership> {
         self.get_membership(input, block).map_err(|e| e.to_string())
@@ -776,13 +802,27 @@ impl PendingWalletRefresh {
         }
         if !self.offline {
             session.invisi.chain.canonical(&self.anchor)?;
+            let mut checked =
+                std::collections::BTreeMap::from([(self.anchor.number, &self.anchor)]);
             for receipt in &self.receipts {
-                if self.public_generation.is_none()
-                    && session.source.receipt(receipt.transaction_hash)?.as_ref() != Some(receipt)
-                {
-                    return Err("canonical candidate receipt changed".into());
+                if self.public_generation.is_none() {
+                    if session.source.receipt(receipt.transaction_hash)?.as_ref() != Some(receipt) {
+                        return Err("canonical candidate receipt changed".into());
+                    }
+                    session.invisi.chain.canonical(&receipt.block)?;
+                    continue;
                 }
-                session.invisi.chain.canonical(&receipt.block)?;
+                match checked.entry(receipt.block.number) {
+                    std::collections::btree_map::Entry::Occupied(entry) => {
+                        if *entry.get() != &receipt.block {
+                            return Err("conflicting canonical receipt block".into());
+                        }
+                    }
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        session.invisi.chain.canonical(&receipt.block)?;
+                        entry.insert(&receipt.block);
+                    }
+                }
             }
         }
         if let (Some(history), Some(generation)) = (&session.public_history, self.public_generation)
@@ -1488,11 +1528,8 @@ impl WalletSession {
         let known = if options.offline {
             indexed.clone()
         } else {
-            self.invisi.chain.snapshot()?
+            self.invisi.chain.canonical_snapshot()?
         };
-        if !options.offline {
-            self.invisi.chain.canonical(&known)?;
-        }
         let read_snapshot =
             (!options.offline).then(|| Arc::new(ScanReadSnapshot::new(known.clone())));
         let target = options.to_block.unwrap_or(indexed.number);

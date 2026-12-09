@@ -848,3 +848,236 @@ async fn cached_successful_receipt_must_match_a_request_read_after_recovery() {
         Err(Error::InvalidMessage)
     ));
 }
+
+fn provisional_session() -> Value {
+    let mut session = named_fixture("succeeded");
+    session["evidenceStatus"] = json!("provisional");
+    session
+}
+
+fn withdrawn_session(status: &str) -> Value {
+    let mut session = provisional_session();
+    session["status"] = json!(status);
+    session["receipt"] = Value::Null;
+    session["evidenceStatus"] = Value::Null;
+    if status == "failed" {
+        session["failureReason"] = json!("expired");
+    }
+    session
+}
+
+fn client_with_replies(replies: impl IntoIterator<Item = HttpResponse>) -> (IppClient, Arc<Fake>) {
+    let fake = Arc::new(Fake::default());
+    fake.replies.lock().unwrap().extend(replies);
+    let client = IppClient::with_transport(
+        "https://connect.invisipay.fi/session",
+        "opaque",
+        fake.clone(),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    (client, fake)
+}
+
+#[test]
+fn provisional_evidence_requires_a_successful_payment_with_a_receipt() {
+    let provisional = provisional_session();
+    assert_eq!(
+        parse_payment_session(provisional.clone(), None)
+            .unwrap()
+            .into_value(),
+        provisional
+    );
+
+    let mut invalid_receipt = provisional.clone();
+    invalid_receipt["receipt"]["blockNumber"] = json!("invalid");
+    let mut missing_receipt = provisional.clone();
+    missing_receipt["receipt"] = Value::Null;
+    let mut processing = withdrawn_session("processing");
+    processing["evidenceStatus"] = json!("provisional");
+    let mut credit = named_fixture("credit-open");
+    credit["status"] = json!("succeeded");
+    credit["activeRequestId"] = provisional["activeRequestId"].clone();
+    credit["links"] = provisional["links"].clone();
+    let mut receipt = provisional["receipt"].clone();
+    receipt["creditId"] = json!("credit_test");
+    receipt["creditStatus"] = json!("active");
+    receipt["owner"] = receipt["protocolAddress"].clone();
+    receipt["grantId"] = json!("1");
+    receipt["verificationBlock"] =
+        json!({"number": "1", "hash": receipt["blockHash"], "timestamp": receipt["completedAt"]});
+    receipt["expiresAt"] = json!("2027-11-17T08:00:00Z");
+    credit["receipt"] = receipt;
+    credit["evidenceStatus"] = json!("confirmed");
+    assert!(parse_payment_session(credit.clone(), None).is_ok());
+    credit["evidenceStatus"] = json!("provisional");
+    for invalid in [invalid_receipt, missing_receipt, processing, credit] {
+        assert!(matches!(
+            parse_payment_session(invalid, None),
+            Err(Error::InvalidMessage)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn only_provisional_session_receipts_can_be_replaced_or_withdrawn() {
+    let provisional = provisional_session();
+    let confirmed = named_fixture("succeeded");
+    let mut reconciling = confirmed.clone();
+    reconciling["evidenceStatus"] = json!("reconciling");
+    let mut disputed = confirmed.clone();
+    disputed["evidenceStatus"] = json!("disputed");
+    let mut replacement = provisional.clone();
+    replacement["receipt"]["blockHash"] = json!(format!("0x{}", "02".repeat(32)));
+    let mut final_replacement = replacement.clone();
+    final_replacement["evidenceStatus"] = json!("confirmed");
+    let mut disputed_replacement = replacement.clone();
+    disputed_replacement["evidenceStatus"] = json!("disputed");
+    let mut different_request = replacement.clone();
+    different_request["activeRequestId"] = json!("req_other");
+    let mut different_terms = replacement.clone();
+    different_terms["merchant"]["name"] = json!("Changed");
+    let requires_action = withdrawn_session("requires_action");
+    let processing = withdrawn_session("processing");
+    let failed = withdrawn_session("failed");
+    for (old, next, valid) in [
+        (&provisional, &requires_action, true),
+        (&provisional, &processing, true),
+        (&provisional, &failed, true),
+        (&provisional, &replacement, true),
+        (&provisional, &final_replacement, true),
+        (&provisional, &disputed_replacement, true),
+        (&provisional, &reconciling, false),
+        (&provisional, &different_request, false),
+        (&provisional, &different_terms, false),
+        (&confirmed, &reconciling, true),
+        (&confirmed, &provisional, false),
+        (&confirmed, &final_replacement, false),
+        (&reconciling, &provisional, false),
+        (&reconciling, &requires_action, false),
+        (&disputed, &provisional, false),
+        (&failed, &provisional, false),
+    ] {
+        let (mut client, _) = client_with_replies([reply(old.clone()), reply(next.clone())]);
+        client.read_session(None).await.unwrap();
+        let result = client.read_session(None).await;
+        if valid {
+            assert_eq!(result.unwrap().as_value(), next);
+        } else {
+            assert!(matches!(result, Err(Error::InvalidMessage)));
+        }
+    }
+}
+
+#[tokio::test]
+async fn request_and_confirm_use_the_session_to_protect_payment_success() {
+    for session in [
+        withdrawn_session("processing"),
+        provisional_session(),
+        named_fixture("succeeded"),
+    ] {
+        let formally_succeeded = session["evidenceStatus"] == "confirmed";
+        let request = named_fixture("payment-request");
+        let mut succeeded_request = request.clone();
+        succeeded_request["status"] = json!("succeeded");
+        let mut confirm_response = reply(request.clone());
+        confirm_response.headers.insert(
+            "location".into(),
+            session["links"]["request"]["href"].as_str().unwrap().into(),
+        );
+        let (mut client, _) = client_with_replies([
+            reply(session),
+            reply(succeeded_request.clone()),
+            reply(request.clone()),
+            reply(succeeded_request),
+            confirm_response,
+        ]);
+        assert_eq!(
+            client.read_request(None).await.unwrap().as_value()["status"],
+            "succeeded"
+        );
+        let refreshed = client.read_request(None).await;
+        assert_eq!(
+            client.read_request(None).await.unwrap().as_value()["status"],
+            "succeeded"
+        );
+        let replayed = client.confirm("base_usdc", "confirm-1", None).await;
+        for result in [refreshed, replayed] {
+            if formally_succeeded {
+                assert!(matches!(result, Err(Error::InvalidMessage)));
+            } else {
+                assert_eq!(result.unwrap().into_value(), request);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn formal_payment_success_rejects_the_first_non_successful_request() {
+    let request = named_fixture("payment-request");
+    for evidence in ["confirmed", "reconciling", "disputed"] {
+        let mut session = named_fixture("succeeded");
+        session["evidenceStatus"] = json!(evidence);
+        let (mut client, _) = client_with_replies([reply(session), reply(request.clone())]);
+        client.read_session(None).await.unwrap();
+        assert!(matches!(
+            client.read_request(None).await,
+            Err(Error::InvalidMessage)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn failed_requests_and_successful_credit_requests_remain_terminal() {
+    for (mode, initial, failure) in [
+        ("payment", "failed", json!("expired")),
+        ("credit", "succeeded", Value::Null),
+    ] {
+        let mut session = named_fixture(&format!("{mode}-open"));
+        let request = named_fixture(&format!("{mode}-request"));
+        session["status"] = json!("processing");
+        session["activeRequestId"] = request["requestId"].clone();
+        session["links"]["request"] =
+            json!({"href": "https://connect.invisipay.fi/read", "method": "GET"});
+        let mut terminal_request = request.clone();
+        terminal_request["status"] = json!(initial);
+        terminal_request["failureReason"] = failure;
+        let (mut client, _) =
+            client_with_replies([reply(session), reply(terminal_request), reply(request)]);
+        client.read_request(None).await.unwrap();
+        assert!(matches!(
+            client.read_request(None).await,
+            Err(Error::InvalidMessage)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn wait_for_result_waits_for_confirmed_evidence_or_failure() {
+    let confirmed = named_fixture("succeeded");
+    let mut reconciling = confirmed.clone();
+    reconciling["evidenceStatus"] = json!("reconciling");
+    let mut disputed = confirmed.clone();
+    disputed["evidenceStatus"] = json!("disputed");
+    for sequence in [
+        vec![
+            provisional_session(),
+            withdrawn_session("requires_action"),
+            confirmed.clone(),
+        ],
+        vec![reconciling, disputed, confirmed],
+        vec![provisional_session(), withdrawn_session("failed")],
+    ] {
+        let expected = sequence.last().unwrap().clone();
+        let reads = sequence.len();
+        let (mut client, fake) = client_with_replies(sequence.into_iter().map(reply));
+        let session = client
+            .wait_for_result(Duration::from_millis(1), Duration::from_secs(1), None)
+            .await
+            .unwrap();
+        assert_eq!(session.into_value(), expected);
+        let calls = fake.calls.lock().unwrap();
+        assert_eq!(calls.len(), reads);
+        assert!(calls.iter().all(|call| call.method == "GET"));
+    }
+}

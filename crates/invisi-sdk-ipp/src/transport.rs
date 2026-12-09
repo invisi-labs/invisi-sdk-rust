@@ -377,9 +377,14 @@ impl IppClient {
             if !old.0["activeRequestId"].is_null() {
                 check(old.0["activeRequestId"] == s.0["activeRequestId"])?;
             }
-            terminal(&old.0, &s.0)?;
-            if !old.0["receipt"].is_null() {
-                check(old.0["receipt"] == s.0["receipt"])?;
+            if old.0["evidenceStatus"] == "provisional" {
+                check(s.0["evidenceStatus"] != "reconciling")?;
+            } else {
+                terminal(&old.0, &s.0)?;
+                check(old.0["status"] != "succeeded" || s.0["evidenceStatus"] != "provisional")?;
+                if !old.0["receipt"].is_null() {
+                    check(old.0["receipt"] == s.0["receipt"])?;
+                }
             }
         }
         if let Some(r) = &self.request {
@@ -415,13 +420,21 @@ impl IppClient {
         if let Some(option) = &self.option {
             check(r.0["optionId"] == *option)?;
         }
+        if r.0["mode"] == "payment"
+            && session.0["status"] == "succeeded"
+            && session.0["evidenceStatus"] != "provisional"
+        {
+            check(r.0["status"] == "succeeded")?;
+        }
         if let Some(old) = &self.request {
             for (k, v) in old.0.as_object().ok_or(Error::InvalidMessage)? {
                 if !["status", "failureReason", "links"].contains(&k.as_str()) {
                     check(r.0[k] == *v)?;
                 }
             }
-            terminal(&old.0, &r.0)?;
+            if old.0["mode"] != "payment" || old.0["status"] == "failed" {
+                terminal(&old.0, &r.0)?;
+            }
         }
         self.option = Some(text(&r.0["optionId"])?.into());
         self.request = Some(r.clone());
@@ -525,7 +538,9 @@ impl IppClient {
             loop {
                 let wait = match self.read_session(cancel).await {
                     Ok(s) => {
-                        if s.0["status"] == "succeeded" || s.0["status"] == "failed" {
+                        if s.0["status"] == "failed"
+                            || s.0["status"] == "succeeded" && s.0["evidenceStatus"] == "confirmed"
+                        {
                             return Ok(s);
                         }
                         self.retry_after.unwrap_or(interval)

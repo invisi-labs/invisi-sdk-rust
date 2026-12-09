@@ -634,7 +634,11 @@ pub fn parse_payment_session(v: Value, origin: Option<&str>) -> Result<crate::Pa
     }
     if v["status"] == "succeeded" {
         receipt(&v["receipt"], m == "credit")?;
-        require(["confirmed", "reconciling", "disputed"].contains(&text(&v["evidenceStatus"])?))?;
+        let evidence = text(&v["evidenceStatus"])?;
+        require(
+            ["confirmed", "reconciling", "disputed"].contains(&evidence)
+                || (evidence == "provisional" && m == "payment"),
+        )?;
     } else {
         require(v["receipt"].is_null() && v["evidenceStatus"].is_null())?;
     }

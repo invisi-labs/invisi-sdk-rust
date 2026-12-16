@@ -32,6 +32,7 @@ jobs:
       - run: python3 scripts/test-sync-recursive-keys.py
       - run: cargo clippy --locked --workspace --all-features --all-targets
       - run: cargo fmt --all --check
+      - run: python3 scripts/test-fresh-resolution.py
       - run: cargo test --locked --workspace --all-features
       - run: cargo build --locked -p invisi-sdk-ffi --release
       - run: python3 scripts/check-native-exports.py target/release/libinvisi_sdk_ffi.so

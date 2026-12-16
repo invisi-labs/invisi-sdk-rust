@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.11
+
+- Accept null IPP session descriptions. Accept provisional evidence for succeeded sessions with valid receipts; continue polling until confirmed success or failure, with validation and HTTP regression coverage.
+- Preserve terminal session state and immutable receipts when refreshing IPP payment sessions.
+- Align all nine public crates, exact sibling dependencies, lockfile, current documentation and release tooling at 1.3.11. The private examples remain 0.1.0; protocol and C ABI versions, fee-lock/gas model identities and proving-resource pins are unchanged.
+
 ## 1.3.10
 
 - Reuse canonical block reads and authenticated indexed-head state within public-history scans, reducing repeated chain/RPC reads while retaining canonical-anchor, membership and deployment validation. Changed or incomplete history remains rejected or rewound for rebuilding.

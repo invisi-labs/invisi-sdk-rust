@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.12
+
+- Constrain the shared Protocol crate to the validated `syn-solidity` 1.7.3 dependency so fresh registry consumers of Alloy 1.5.7 avoid incompatible Syn 3 AST types introduced by newer upstream releases. Existing locked dependency versions remain unchanged.
+- Check standalone consumer dependency resolution without the workspace lockfile in CI.
+- Align all nine public crates, exact sibling dependencies, lockfile, current documentation and release tooling at 1.3.12. The private examples remain 0.1.0; protocol and C ABI versions, fee-lock/gas model identities and proving-resource pins are unchanged.
+
 ## 1.3.11
 
 - Accept null IPP session descriptions. Accept provisional evidence for succeeded sessions with valid receipts; continue polling until confirmed success or failure, with validation and HTTP regression coverage.

@@ -16,7 +16,7 @@ with tempfile.TemporaryDirectory(prefix='invisi-fresh-resolution-') as temporary
         '[dependencies]\ninvisi-sdk-protocol={path='
         + json.dumps(str(ROOT / 'crates/invisi-sdk-protocol')) + '}\n'
     )
-    subprocess.run(['cargo', 'generate-lockfile', '--offline'], cwd=consumer, check=True)
+    subprocess.run(['cargo', 'generate-lockfile'], cwd=consumer, check=True)
     packages = tomllib.loads((consumer / 'Cargo.lock').read_text())['package']
     versions = {package['version'] for package in packages if package['name'] == 'syn-solidity'}
     assert versions == {'1.7.3'}, f'Incompatible Alloy Solidity AST dependency: {versions}'

@@ -87,18 +87,30 @@ pub fn parse_json(bytes: &[u8]) -> Result<Value> {
     de.end().map_err(|_| Error::InvalidMessage)?;
     Ok(v)
 }
-pub(crate) fn object<'a>(
-    v: &'a Value,
+#[derive(Clone, Copy)]
+pub(crate) enum UnknownFields {
+    Reject,
+    Discard,
+}
+use UnknownFields::{Discard, Reject};
+
+pub(crate) fn object(
+    v: &mut Value,
     required: &[&str],
     optional: &[&str],
-) -> Result<&'a Map<String, Value>> {
-    let m = v.as_object().ok_or(Error::InvalidMessage)?;
-    require(
-        required.iter().all(|k| m.contains_key(*k))
-            && m.keys()
-                .all(|k| required.contains(&k.as_str()) || optional.contains(&k.as_str())),
-    )?;
-    Ok(m)
+    unknown: UnknownFields,
+) -> Result<()> {
+    let m = v.as_object_mut().ok_or(Error::InvalidMessage)?;
+    require(required.iter().all(|k| m.contains_key(*k)))?;
+    let known = |k: &str| required.contains(&k) || optional.contains(&k);
+    match unknown {
+        Reject => require(m.keys().all(|k| known(k)))?,
+        Discard => m.retain(|k, _| known(k)),
+    }
+    Ok(())
+}
+fn forbid(v: &Value, keys: &[&str]) -> Result<()> {
+    require(keys.iter().all(|k| v.get(*k).is_none()))
 }
 pub(crate) fn text(v: &Value) -> Result<&str> {
     let s = v.as_str().ok_or(Error::InvalidMessage)?;
@@ -276,8 +288,8 @@ pub(crate) fn bearer(s: &str) -> Result<()> {
 pub(crate) fn idempotency(s: &str) -> Result<()> {
     require(!s.is_empty() && s.len() <= 128 && s.bytes().all(|b| (0x21..=0x7e).contains(&b)))
 }
-fn link(v: &Value, method: &str, origin: Option<&str>) -> Result<()> {
-    object(v, &["href", "method"], &[])?;
+fn link(v: &mut Value, method: &str, origin: Option<&str>) -> Result<()> {
+    object(v, &["href", "method"], &[], Discard)?;
     require(v["method"] == method)?;
     api_url(text(&v["href"])?, origin)?;
     Ok(())
@@ -285,10 +297,12 @@ fn link(v: &Value, method: &str, origin: Option<&str>) -> Result<()> {
 fn header(v: &Value, kind: &str) -> Result<()> {
     require(v["ippVersion"] == 1 && v["type"] == kind)
 }
-fn mode(v: &Value) -> Result<&str> {
-    let s = text(&v["mode"])?;
-    require(["payment", "credit"].contains(&s))?;
-    Ok(s)
+fn mode(v: &Value) -> Result<&'static str> {
+    match v["mode"].as_str() {
+        Some("payment") => Ok("payment"),
+        Some("credit") => Ok("credit"),
+        _ => Err(Error::InvalidMessage),
+    }
 }
 fn status(v: &Value, session: bool) -> Result<()> {
     let s = text(&v["status"])?;
@@ -302,7 +316,7 @@ fn status(v: &Value, session: bool) -> Result<()> {
         v["failureReason"].is_null()
     })
 }
-fn terms(v: &Value, extra: &[&str]) -> Result<()> {
+fn terms(v: &mut Value, extra: &[&str], unknown: UnknownFields) -> Result<()> {
     let mut keys = vec![
         "spender",
         "availableCredit",
@@ -313,9 +327,10 @@ fn terms(v: &Value, extra: &[&str]) -> Result<()> {
         "expiresAt",
     ];
     keys.extend_from_slice(extra);
-    object(v, &keys, &["initialPayment"])?;
-    if let Some(payment) = v.get("initialPayment") {
-        object(payment, &["amount"], &[])?;
+    object(v, &keys, &["initialPayment"], unknown)?;
+    if let Some(payment) = v.get_mut("initialPayment") {
+        forbid(payment, &["recipient", "maxFeeAmount"])?;
+        object(payment, &["amount"], &[], unknown)?;
         uint(&payment["amount"], 126, true)?;
     }
     let s = text(&v["spender"])?;
@@ -335,51 +350,50 @@ fn terms(v: &Value, extra: &[&str]) -> Result<()> {
     timestamp(&v["expiresAt"])?;
     Ok(())
 }
-fn options(v: &Value, mode: &str) -> Result<()> {
-    let list = v.as_array().ok_or(Error::InvalidMessage)?;
+fn options(v: &mut Value, mode: &str, unknown: UnknownFields) -> Result<()> {
+    let list = v.as_array_mut().ok_or(Error::InvalidMessage)?;
     require(!list.is_empty() && list.len() <= 100)?;
+    let (payload, other) = if mode == "payment" {
+        ("amount", "credit")
+    } else {
+        ("credit", "amount")
+    };
     let mut ids = std::collections::HashSet::new();
     for o in list {
+        forbid(o, &[other])?;
         object(
             o,
-            &[
-                "id",
-                "method",
-                "network",
-                "asset",
-                if mode == "payment" {
-                    "amount"
-                } else {
-                    "credit"
-                },
-            ],
+            &["id", "method", "network", "asset", payload],
             &[],
+            unknown,
         )?;
-        require(ids.insert(text(&o["id"])?))?;
         require(o["method"] == "invisi")?;
         network(&o["network"])?;
-        let a = &o["asset"];
-        object(a, &["address", "symbol", "decimals"], &[])?;
+        let a = &mut o["asset"];
+        object(a, &["address", "symbol", "decimals"], &[], unknown)?;
         hex(&a["address"], 20, true)?;
         text(&a["symbol"])?;
         number(&a["decimals"], 255)?;
         if mode == "payment" {
             uint(&o["amount"], 128, true)?;
         } else {
-            terms(&o["credit"], &[])?;
+            terms(&mut o["credit"], &[], unknown)?;
         }
+        require(ids.insert(text(&o["id"])?))?;
     }
     Ok(())
 }
 pub fn parse_checkout_input(v: Value) -> Result<crate::CheckoutInput> {
-    let v = parse_json(&serde_json::to_vec(&v).map_err(|_| Error::InvalidMessage)?)?;
+    let mut v = parse_json(&serde_json::to_vec(&v).map_err(|_| Error::InvalidMessage)?)?;
     object(
-        &v,
+        &mut v,
         &["ippVersion", "mode", "options", "expiresAt"],
         &["description", "returnUrl"],
+        Reject,
     )?;
     require(v["ippVersion"] == 1)?;
-    options(&v["options"], mode(&v)?)?;
+    let m = mode(&v)?;
+    options(&mut v["options"], m, Reject)?;
     timestamp(&v["expiresAt"])?;
     if let Some(s) = v.get("description") {
         text(s)?;
@@ -410,9 +424,9 @@ pub fn parse_checkout_entry(s: &str) -> Result<(String, String)> {
     Ok((session, token))
 }
 pub fn parse_checkout(v: Value) -> Result<crate::Checkout> {
-    let v = parse_json(&serde_json::to_vec(&v).map_err(|_| Error::InvalidMessage)?)?;
+    let mut v = parse_json(&serde_json::to_vec(&v).map_err(|_| Error::InvalidMessage)?)?;
     object(
-        &v,
+        &mut v,
         &[
             "ippVersion",
             "type",
@@ -421,6 +435,7 @@ pub fn parse_checkout(v: Value) -> Result<crate::Checkout> {
             "expiresAt",
         ],
         &[],
+        Discard,
     )?;
     header(&v, "checkout")?;
     api_url(text(&v["sessionUrl"])?, None)?;
@@ -430,10 +445,12 @@ pub fn parse_checkout(v: Value) -> Result<crate::Checkout> {
     Ok(crate::Checkout(v))
 }
 pub fn parse_payment_request(v: Value, origin: Option<&str>) -> Result<crate::Request> {
-    let v = parse_json(&serde_json::to_vec(&v).map_err(|_| Error::InvalidMessage)?)?;
+    let mut v = parse_json(&serde_json::to_vec(&v).map_err(|_| Error::InvalidMessage)?)?;
     let m = mode(&v)?;
+    let other = if m == "payment" { "credit" } else { "payment" };
+    forbid(&v, &["action", other])?;
     object(
-        &v,
+        &mut v,
         &[
             "ippVersion",
             "type",
@@ -447,9 +464,10 @@ pub fn parse_payment_request(v: Value, origin: Option<&str>) -> Result<crate::Re
             "expiresAt",
             "links",
             "failureReason",
-            if m == "payment" { "payment" } else { "credit" },
+            m,
         ],
         &[],
+        Discard,
     )?;
     header(
         &v,
@@ -464,10 +482,12 @@ pub fn parse_payment_request(v: Value, origin: Option<&str>) -> Result<crate::Re
         text(&v[k])?;
     }
     status(&v, false)?;
-    require(timestamp(&v["expiresAt"])? > timestamp(&v["createdAt"])?)?;
-    object(&v["links"], &["credentials"], &[])?;
-    link(&v["links"]["credentials"], "POST", origin)?;
-    let d = &v[m];
+    let expires_at = timestamp(&v["expiresAt"])?;
+    require(expires_at > timestamp(&v["createdAt"])?)?;
+    forbid(&v["links"], &["authorizeInitialPayment"])?;
+    object(&mut v["links"], &["credentials"], &[], Discard)?;
+    link(&mut v["links"]["credentials"], "POST", origin)?;
+    let d = &mut v[m];
     if m == "payment" {
         object(
             d,
@@ -479,9 +499,11 @@ pub fn parse_payment_request(v: Value, origin: Option<&str>) -> Result<crate::Re
                 "recipient",
             ],
             &[],
+            Discard,
         )?;
         uint(&d["amount"], 128, true)?;
-        object(&d["recipient"], &["type", "identity"], &[])?;
+        forbid(&d["recipient"], &["nonce"])?;
+        object(&mut d["recipient"], &["type", "identity"], &[], Discard)?;
         require(d["recipient"]["type"] == "identity")?;
         field(&d["recipient"]["identity"])?;
     } else {
@@ -494,17 +516,18 @@ pub fn parse_payment_request(v: Value, origin: Option<&str>) -> Result<crate::Re
                 "tokenAddress",
                 "creditSharedKey",
             ],
+            Discard,
         )?;
         require(d["operation"] == "create")?;
         field(&d["creditSharedKey"])?;
-        require(timestamp(&d["expiresAt"])? >= timestamp(&v["expiresAt"])?)?;
+        require(timestamp(&d["expiresAt"])? >= expires_at)?;
     }
     network(&d["network"])?;
     hex(&d["protocolAddress"], 20, true)?;
     hex(&d["tokenAddress"], 20, true)?;
     Ok(crate::Request(v))
 }
-fn receipt(v: &Value, credit: bool) -> Result<()> {
+fn receipt(v: &mut Value, credit: bool) -> Result<()> {
     let mut keys = vec![
         "network",
         "protocolAddress",
@@ -514,17 +537,22 @@ fn receipt(v: &Value, credit: bool) -> Result<()> {
         "blockHash",
         "completedAt",
     ];
+    let credit_fields = [
+        "creditId",
+        "creditStatus",
+        "owner",
+        "grantId",
+        "verificationBlock",
+        "expiresAt",
+    ];
+    forbid(v, &["receiptId", "revocationShard", "revocationSlot"])?;
     if credit {
-        keys.extend([
-            "creditId",
-            "creditStatus",
-            "owner",
-            "grantId",
-            "verificationBlock",
-            "expiresAt",
-        ]);
+        keys.extend(credit_fields);
+    } else {
+        forbid(v, &credit_fields)?;
+        forbid(v, &["initialPayment"])?;
     }
-    object(v, &keys, if credit { &["initialPayment"] } else { &[] })?;
+    object(v, &keys, &["initialPayment"], Discard)?;
     network(&v["network"])?;
     hex(&v["protocolAddress"], 20, true)?;
     hex(&v["transactionHash"], 32, true)?;
@@ -538,7 +566,8 @@ fn receipt(v: &Value, credit: bool) -> Result<()> {
             v["creditStatus"] == "active"
                 || v["creditStatus"] == "depleted" && v.get("initialPayment").is_some(),
         )?;
-        if let Some(p) = v.get("initialPayment") {
+        if let Some(p) = v.get_mut("initialPayment") {
+            forbid(p, &["recipient"])?;
             object(
                 p,
                 &[
@@ -549,9 +578,9 @@ fn receipt(v: &Value, credit: bool) -> Result<()> {
                     "feeRecipient",
                 ],
                 &[],
+                Discard,
             )?;
             field(&p["noteCommitment"])?;
-            require(p["noteCommitment"] != v["commitment"])?;
             let gross = uint(&p["grossAmount"], 126, true)?;
             let net = uint(&p["netAmount"], 126, true)?;
             let fee = uint(&p["feeAmount"], 126, false)?;
@@ -561,12 +590,13 @@ fn receipt(v: &Value, credit: bool) -> Result<()> {
                 gross == net + fee
                     && (fee == U256::ZERO) == recipient[2..].bytes().all(|b| b == b'0'),
             )?;
+            require(v["initialPayment"]["noteCommitment"] != v["commitment"])?;
         }
         hex(&v["owner"], 20, true)?;
         uint(&v["grantId"], 128, true)?;
         timestamp(&v["expiresAt"])?;
-        let b = &v["verificationBlock"];
-        object(b, &["number", "hash", "timestamp"], &[])?;
+        let b = &mut v["verificationBlock"];
+        object(b, &["number", "hash", "timestamp"], &[], Discard)?;
         uint(&b["number"], 64, false)?;
         hex(&b["hash"], 32, true)?;
         timestamp(&b["timestamp"])?;
@@ -576,7 +606,7 @@ fn receipt(v: &Value, credit: bool) -> Result<()> {
 pub fn parse_payment_session(v: Value, origin: Option<&str>) -> Result<crate::PaymentSession> {
     let mut v = parse_json(&serde_json::to_vec(&v).map_err(|_| Error::InvalidMessage)?)?;
     object(
-        &v,
+        &mut v,
         &[
             "ippVersion",
             "type",
@@ -595,6 +625,7 @@ pub fn parse_payment_session(v: Value, origin: Option<&str>) -> Result<crate::Pa
             "exceptionSummary",
         ],
         &["description", "returnUrl"],
+        Discard,
     )?;
     header(&v, "payment_session")?;
     if let Some(description) = v.get("description") {
@@ -609,15 +640,15 @@ pub fn parse_payment_session(v: Value, origin: Option<&str>) -> Result<crate::Pa
     let m = mode(&v)?;
     text(&v["sessionId"])?;
     status(&v, true)?;
-    object(&v["merchant"], &["name"], &[])?;
+    object(&mut v["merchant"], &["name"], &[], Discard)?;
     text(&v["merchant"]["name"])?;
     if let Some(address) = v.get("returnUrl") {
         return_url(address)?;
     }
-    options(&v["options"], m)?;
+    options(&mut v["options"], m, Discard)?;
     require(timestamp(&v["expiresAt"])? > timestamp(&v["createdAt"])?)?;
-    object(&v["links"], &["confirm", "request"], &[])?;
-    link(&v["links"]["confirm"], "POST", origin)?;
+    object(&mut v["links"], &["confirm", "request"], &[], Discard)?;
+    link(&mut v["links"]["confirm"], "POST", origin)?;
     if v["activeRequestId"].is_null() {
         require(
             v["links"]["request"].is_null() && (v["status"] == "open" || v["status"] == "failed"),
@@ -625,17 +656,17 @@ pub fn parse_payment_session(v: Value, origin: Option<&str>) -> Result<crate::Pa
     } else {
         text(&v["activeRequestId"])?;
         require(v["status"] != "open")?;
-        link(&v["links"]["request"], "GET", origin)?;
+        link(&mut v["links"]["request"], "GET", origin)?;
     }
     if v["status"] == "succeeded" {
-        receipt(&v["receipt"], m == "credit")?;
+        receipt(&mut v["receipt"], m == "credit")?;
         let evidence = text(&v["evidenceStatus"])?;
         require(["confirmed", "provisional", "reconciling", "disputed"].contains(&evidence))?;
     } else {
         require(v["receipt"].is_null() && v["evidenceStatus"].is_null())?;
     }
-    let e = &v["exceptionSummary"];
-    object(e, &["count", "unresolvedCount"], &[])?;
+    let e = &mut v["exceptionSummary"];
+    object(e, &["count", "unresolvedCount"], &[], Discard)?;
     number(&e["count"], 9007199254740991)?;
     number(
         &e["unresolvedCount"],
@@ -644,9 +675,9 @@ pub fn parse_payment_session(v: Value, origin: Option<&str>) -> Result<crate::Pa
     Ok(crate::PaymentSession(v))
 }
 pub fn parse_credential(v: Value, request: Option<&crate::Request>) -> Result<crate::Credential> {
-    let v = parse_json(&serde_json::to_vec(&v).map_err(|_| Error::InvalidMessage)?)?;
+    let mut v = parse_json(&serde_json::to_vec(&v).map_err(|_| Error::InvalidMessage)?)?;
     object(
-        &v,
+        &mut v,
         &[
             "ippVersion",
             "type",
@@ -657,13 +688,14 @@ pub fn parse_credential(v: Value, request: Option<&crate::Request>) -> Result<cr
             "proof",
         ],
         &[],
+        Reject,
     )?;
     header(&v, "credential")?;
     let m = mode(&v)?;
     require(v["method"] == "invisi")?;
     text(&v["sessionId"])?;
     text(&v["requestId"])?;
-    let p = &v["proof"];
+    let p = &mut v["proof"];
     object(
         p,
         &["type", "transactionHash", "commitment"],
@@ -672,6 +704,7 @@ pub fn parse_credential(v: Value, request: Option<&crate::Request>) -> Result<cr
         } else {
             &[]
         },
+        Reject,
     )?;
     require(
         p["type"]

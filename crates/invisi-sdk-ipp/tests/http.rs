@@ -404,15 +404,20 @@ async fn confirm_credential_and_recovery_keep_original_links_and_terms() {
         .await
         .is_err());
     let credential = parse_credential(fixture("credential"), Some(&r)).unwrap();
-    let mut ack = reply(
-        json!({"ippVersion":1,"type":"credential_acknowledgement","status":"accepted","sessionId":"ses_test","requestId":"req_test"}),
-    );
+    let expected = json!({
+        "ippVersion": 1, "type": "credential_acknowledgement", "status": "accepted",
+        "sessionId": "ses_test", "requestId": "req_test"
+    });
+    let mut extended = expected.clone();
+    extended["extra"] = json!({"value": true});
+    let mut ack = reply(extended);
     ack.status = 202;
     fake.replies.lock().unwrap().push_back(ack);
-    client
+    let accepted = client
         .submit_credential(&credential, Some("credential-1"), None)
         .await
         .unwrap();
+    assert_eq!(accepted.into_value(), expected);
     let mut processing = request.clone();
     processing["status"] = json!("processing");
     fake.replies.lock().unwrap().push_back(reply(processing));
@@ -524,9 +529,13 @@ async fn service_errors_are_sanitized_and_cookies_are_not_sent() {
         .headers
         .insert("Set-Cookie".into(), "credential=opaque; Secure".into());
     fake.replies.lock().unwrap().push_back(response);
-    let mut error = reply(
-        json!({"ippVersion":1,"type":"error","error":{"code":"temporarily_unavailable","message":"secret opaque echoed","retryable":true}}),
-    );
+    let mut error = reply(json!({
+        "ippVersion": 1, "type": "error", "extra": "opaque",
+        "error": {
+            "code": "temporarily_unavailable", "message": "secret opaque echoed",
+            "retryable": true, "extra": "opaque"
+        }
+    }));
     error.status = 503;
     error.headers.insert("Retry-After".into(), "5".into());
     fake.replies.lock().unwrap().push_back(error);
@@ -663,11 +672,17 @@ async fn payment_required_recovery_retains_initial_terms_with_custom_transport()
 }
 #[tokio::test]
 async fn malformed_service_codes_and_unexpected_success_statuses_are_rejected() {
-    for (status, code) in [(503, "Bad_Code"), (503, "1bad"), (201, "valid_code")] {
+    for (status, code) in [
+        (503, json!("Bad_Code")),
+        (503, json!("1bad")),
+        (503, json!(1)),
+        (201, json!("valid_code")),
+    ] {
         let fake = Arc::new(Fake::default());
-        let mut error = reply(
-            json!({"ippVersion":1,"type":"error","error":{"code":code,"message":"service error","retryable":true}}),
-        );
+        let mut error = reply(json!({
+            "ippVersion": 1, "type": "error", "extra": true,
+            "error": {"code": code, "message": "service error", "retryable": true}
+        }));
         error.status = status;
         fake.replies.lock().unwrap().push_back(error);
         let mut client = IppClient::with_transport(
@@ -911,7 +926,20 @@ fn provisional_evidence_requires_a_successful_session_with_a_receipt() {
     credit["evidenceStatus"] = json!("confirmed");
     assert!(parse_payment_session(credit.clone(), None).is_ok());
     credit["evidenceStatus"] = json!("provisional");
-    assert!(parse_payment_session(credit, None).is_ok());
+    credit["options"][0]["credit"]["initialPayment"] = json!({"amount": "5"});
+    credit["receipt"]["initialPayment"] = json!({
+        "noteCommitment": format!("0x{}", "02".repeat(32)),
+        "grossAmount": "6", "netAmount": "5", "feeAmount": "1",
+        "feeRecipient": credit["receipt"]["owner"]
+    });
+    let mut extended = credit.clone();
+    extended["receipt"]["verificationBlock"]["extra"] = json!(1);
+    extended["receipt"]["initialPayment"]["extra"] = json!(true);
+    let parsed = parse_payment_session(extended, None).unwrap();
+    assert_eq!(parsed.as_value(), &credit);
+    assert!(matches!(parsed.receipt(), Some(Receipt::Credit(_))));
+    credit["receipt"]["initialPayment"]["recipient"] = Value::Null;
+    assert!(parse_payment_session(credit, None).is_err());
     for invalid in [invalid_receipt, missing_receipt, processing] {
         assert!(matches!(
             parse_payment_session(invalid, None),

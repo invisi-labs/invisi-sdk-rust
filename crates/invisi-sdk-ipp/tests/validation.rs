@@ -1,5 +1,21 @@
-use invisi_sdk_ipp::{api_url, parse_checkout_input, parse_json, parse_payment_session};
-use serde_json::json;
+use invisi_sdk_ipp::{
+    api_url, assert_request_matches_session, parse_checkout, parse_checkout_input,
+    parse_credential, parse_json, parse_payment_request, parse_payment_session,
+};
+use serde_json::{json, Value};
+
+fn fixture(name: &str) -> Value {
+    let vectors: Value =
+        serde_json::from_str(include_str!("fixtures/ipp-wire-vectors.json")).unwrap();
+    let case = vectors["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["name"] == name)
+        .unwrap();
+    parse_json(case["json"].as_str().unwrap().as_bytes()).unwrap()
+}
+
 #[test]
 fn json_preserves_finite_numbers_and_normalizes_safe_integers() {
     assert_eq!(
@@ -19,15 +35,7 @@ fn strict_json_rejects_duplicate_keys_and_numeric_overflow() {
 }
 #[test]
 fn session_numbers_still_enforce_field_limits() {
-    let vectors: serde_json::Value =
-        serde_json::from_str(include_str!("fixtures/ipp-wire-vectors.json")).unwrap();
-    let case = vectors["cases"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|case| case["name"] == "payment-open")
-        .unwrap();
-    let session = parse_json(case["json"].as_str().unwrap().as_bytes()).unwrap();
+    let session = fixture("payment-open");
     for (path, value) in [
         ("/ippVersion", json!(1.5)),
         ("/options/0/asset/decimals", json!(1.2)),
@@ -74,23 +82,104 @@ fn checkout_input_enforces_terms_and_allows_expired_replay() {
     assert!(parse_checkout_input(invalid).is_err());
 }
 
+fn add_extensions(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            fields.values_mut().for_each(add_extensions);
+            fields.insert(
+                "extra".into(),
+                json!({"score": -1.5, "id": 9007199254740993_u64}),
+            );
+        }
+        Value::Array(items) => items.iter_mut().for_each(add_extensions),
+        _ => {}
+    }
+}
+
 #[test]
-fn invisi_request_uses_method_and_terms_without_action() {
-    let vectors: serde_json::Value =
-        serde_json::from_str(include_str!("fixtures/ipp-wire-vectors.json")).unwrap();
-    let case = vectors["cases"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|case| {
-            let raw = case["json"].as_str().unwrap_or("");
-            raw.contains("payment_request") && case["valid"].as_bool().unwrap_or(false)
-        })
-        .unwrap_or(&vectors["cases"][1]);
-    let mut request: serde_json::Value =
-        serde_json::from_str(case["json"].as_str().unwrap()).unwrap();
-    request.as_object_mut().unwrap().remove("action");
-    assert!(invisi_sdk_ipp::parse_payment_request(request.clone(), None).is_ok());
-    request["action"] = json!({"type":"invisi_transaction"});
-    assert!(invisi_sdk_ipp::parse_payment_request(request, None).is_err());
+fn responses_discard_extensions_before_matching_and_serializing() {
+    let checkout = fixture("checkout");
+    let mut extended = checkout.clone();
+    add_extensions(&mut extended);
+    assert_eq!(parse_checkout(extended).unwrap().into_value(), checkout);
+
+    for (mut session, mut request) in [
+        (fixture("succeeded"), fixture("payment-request")),
+        (fixture("credit-open"), fixture("credit-request")),
+    ] {
+        if request["mode"] == "credit" {
+            let initial = json!({"amount": "5"});
+            session["options"][0]["credit"]["initialPayment"] = initial.clone();
+            request["credit"]["initialPayment"] = initial;
+        }
+        let mut extended_session = session.clone();
+        let mut extended_request = request.clone();
+        add_extensions(&mut extended_session);
+        add_extensions(&mut extended_request);
+        extended_session["sessionid"] = json!("ignored");
+        let s = parse_payment_session(extended_session, None).unwrap();
+        let r = parse_payment_request(extended_request, None).unwrap();
+        assert_eq!(s.as_value(), &session);
+        assert_eq!(serde_json::to_value(&r).unwrap(), request);
+        assert_request_matches_session(&r, &s).unwrap();
+    }
+}
+
+#[test]
+fn forbidden_fields_are_rejected_even_when_null() {
+    let mut payment = fixture("payment-request");
+    payment["action"] = json!({"type":"invisi_transaction"});
+    assert!(parse_payment_request(payment, None).is_err());
+
+    let mut request = fixture("credit-request");
+    request["credit"]["initialPayment"] = json!({"amount": "5"});
+    for (path, key) in [
+        ("", "action"),
+        ("", "payment"),
+        ("/links", "authorizeInitialPayment"),
+        ("/credit/initialPayment", "recipient"),
+        ("/credit/initialPayment", "maxFeeAmount"),
+    ] {
+        let mut invalid = request.clone();
+        invalid.pointer_mut(path).unwrap()[key] = Value::Null;
+        assert!(parse_payment_request(invalid, None).is_err(), "{key}");
+    }
+    for key in [
+        "receiptId",
+        "revocationShard",
+        "revocationSlot",
+        "grantId",
+        "initialPayment",
+    ] {
+        let mut invalid = fixture("succeeded");
+        invalid["receipt"][key] = Value::Null;
+        assert!(parse_payment_session(invalid, None).is_err(), "{key}");
+    }
+    for (name, key) in [("payment-open", "credit"), ("credit-open", "amount")] {
+        let mut invalid = fixture(name);
+        invalid["options"][0][key] = Value::Null;
+        assert!(parse_payment_session(invalid, None).is_err(), "{key}");
+    }
+}
+
+#[test]
+fn input_extensions_are_rejected_at_every_level() {
+    let mut input = fixture("create-credit");
+    input["options"][0]["credit"]["initialPayment"] = json!({"amount": "5"});
+    assert!(parse_checkout_input(input.clone()).is_ok());
+    for path in [
+        "/options/0",
+        "/options/0/asset",
+        "/options/0/credit",
+        "/options/0/credit/initialPayment",
+    ] {
+        let mut invalid = input.clone();
+        invalid.pointer_mut(path).unwrap()["extra"] = Value::Null;
+        assert!(parse_checkout_input(invalid).is_err(), "{path}");
+    }
+    for path in ["", "/proof"] {
+        let mut invalid = fixture("credit-credential");
+        invalid.pointer_mut(path).unwrap()["extra"] = Value::Null;
+        assert!(parse_credential(invalid, None).is_err(), "{path}");
+    }
 }

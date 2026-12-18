@@ -195,12 +195,22 @@ impl Http {
             .unwrap_or("")
             .trim();
         check(ct.eq_ignore_ascii_case("application/json"))?;
-        let value = parse_json(&response.body)?;
+        let mut value = parse_json(&response.body)?;
         if !statuses.contains(&response.status) {
             check(!(200..300).contains(&response.status))?;
-            object(&value, &["ippVersion", "type", "error"], &[])?;
+            object(
+                &mut value,
+                &["ippVersion", "type", "error"],
+                &[],
+                UnknownFields::Discard,
+            )?;
             check(value["ippVersion"] == 1 && value["type"] == "error")?;
-            object(&value["error"], &["code", "message", "retryable"], &[])?;
+            object(
+                &mut value["error"],
+                &["code", "message", "retryable"],
+                &[],
+                UnknownFields::Discard,
+            )?;
             text(&value["error"]["code"])?;
             text(&value["error"]["message"])?;
             let retryable = value["error"]["retryable"]
@@ -487,7 +497,7 @@ impl IppClient {
         }
         let r = self.request.as_ref().ok_or(Error::InvalidMessage)?;
         parse_credential(credential.0.clone(), Some(r))?;
-        let (v, _) = self
+        let (mut v, _) = self
             .http
             .send(
                 text(&r.0["links"]["credentials"]["href"])?,
@@ -500,9 +510,10 @@ impl IppClient {
             )
             .await?;
         object(
-            &v,
+            &mut v,
             &["ippVersion", "type", "sessionId", "requestId", "status"],
             &[],
+            UnknownFields::Discard,
         )?;
         check(
             v["ippVersion"] == 1

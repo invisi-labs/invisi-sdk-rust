@@ -60,23 +60,18 @@ impl<'de> Deserialize<'de> for Unique {
                 Ok(Unique(Value::Null))
             }
             fn visit_u64<E: serde::de::Error>(self, n: u64) -> std::result::Result<Unique, E> {
-                if n > 9007199254740991 {
-                    return Err(E::custom("unsafe number"));
-                }
                 Ok(Unique(n.into()))
             }
             fn visit_i64<E: serde::de::Error>(self, n: i64) -> std::result::Result<Unique, E> {
-                if n < 0 {
-                    Err(E::custom("negative number"))
-                } else {
-                    self.visit_u64(n as u64)
-                }
+                Ok(Unique(n.into()))
             }
             fn visit_f64<E: serde::de::Error>(self, n: f64) -> std::result::Result<Unique, E> {
-                if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= 9007199254740991.0 {
+                if n.fract() == 0.0 && (0.0..=9007199254740991.0).contains(&n) {
                     self.visit_u64(n as u64)
                 } else {
-                    Err(E::custom("unsafe number"))
+                    serde_json::Number::from_f64(n)
+                        .map(|number| Unique(number.into()))
+                        .ok_or_else(|| E::custom("non-finite number"))
                 }
             }
         }

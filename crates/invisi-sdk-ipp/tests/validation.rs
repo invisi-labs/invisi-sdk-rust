@@ -1,17 +1,45 @@
-use invisi_sdk_ipp::{api_url, parse_checkout_input, parse_json};
+use invisi_sdk_ipp::{api_url, parse_checkout_input, parse_json, parse_payment_session};
 use serde_json::json;
 #[test]
-fn strict_json_rejects_duplicate_keys_and_noncanonical_numbers() {
+fn json_preserves_finite_numbers_and_normalizes_safe_integers() {
+    assert_eq!(
+        parse_json(b"[-1,1.2,9007199254740993,6.0,6e0]").unwrap(),
+        json!([-1, 1.2, 9007199254740993_u64, 6, 6])
+    );
+}
+#[test]
+fn strict_json_rejects_duplicate_keys_and_numeric_overflow() {
     for input in [
         r#"{"a":1,"a":2}"#,
         r#"{"a":{"b":1,"b":2}}"#,
-        r#"{"a":1.2}"#,
-        r#"{"a":-1}"#,
-        r#"{"a":9007199254740992}"#,
+        r#"{"a":1e400}"#,
     ] {
         assert!(parse_json(input.as_bytes()).is_err(), "{input}");
     }
-    assert!(parse_json(br#"{"a":1}"#).is_ok());
+}
+#[test]
+fn session_numbers_still_enforce_field_limits() {
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/ipp-wire-vectors.json")).unwrap();
+    let case = vectors["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["name"] == "payment-open")
+        .unwrap();
+    let session = parse_json(case["json"].as_str().unwrap().as_bytes()).unwrap();
+    for (path, value) in [
+        ("/ippVersion", json!(1.5)),
+        ("/options/0/asset/decimals", json!(1.2)),
+        ("/options/0/asset/decimals", json!(256)),
+        ("/exceptionSummary/count", json!(-1)),
+        ("/exceptionSummary/count", json!(9007199254740992_u64)),
+        ("/exceptionSummary/unresolvedCount", json!(1)),
+    ] {
+        let mut invalid = session.clone();
+        *invalid.pointer_mut(path).unwrap() = value;
+        assert!(parse_payment_session(invalid, None).is_err(), "{path}");
+    }
 }
 #[test]
 fn exact_https_links_reject_normalization_and_secrets() {

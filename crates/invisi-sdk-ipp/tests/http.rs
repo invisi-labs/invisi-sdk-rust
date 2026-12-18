@@ -39,6 +39,28 @@ fn reply(v: Value) -> HttpResponse {
         body: serde_json::to_vec(&v).unwrap(),
     }
 }
+
+fn extended(value: &Value, revision: u8) -> Value {
+    let mut result = value.clone();
+    for path in [
+        "",
+        "/merchant",
+        "/options/0/asset",
+        "/options/0/credit",
+        "/payment/recipient",
+        "/credit",
+        "/credit/initialPayment",
+        "/receipt",
+        "/receipt/initialPayment",
+        "/error",
+    ] {
+        if let Some(Value::Object(fields)) = result.pointer_mut(path) {
+            fields.insert("extra".into(), json!({"revision": revision}));
+        }
+    }
+    result
+}
+
 #[tokio::test]
 async fn session_changes_are_rejected_and_transport_uses_exact_get_url() {
     let fake = Arc::new(Fake::default());
@@ -477,8 +499,8 @@ async fn merchant_creation_replays_expired_input_across_service_origins() {
     input["returnUrl"] = json!("merchant-app://orders/1");
     let input = parse_checkout_input(input).unwrap();
     let checkout = json!({"ippVersion":1,"type":"checkout","sessionUrl":"https://connect.invisipay.fi/session","checkoutUrl":create_checkout_url("https://connect.invisipay.fi/session","wallet-token","https://wallet.example.test/checkout").unwrap(),"expiresAt":input.expires_at()});
-    for _ in 0..2 {
-        let mut response = reply(checkout.clone());
+    for revision in 1..=2 {
+        let mut response = reply(extended(&checkout, revision));
         response.status = 201;
         fake.replies.lock().unwrap().push_back(response);
     }
@@ -505,6 +527,7 @@ async fn merchant_creation_replays_expired_input_across_service_origins() {
             .await
             .unwrap();
         assert_eq!(c.session_url(), "https://connect.invisipay.fi/session");
+        assert_eq!(c.as_value(), &checkout);
     }
     let calls = fake.calls.lock().unwrap();
     assert_eq!(
@@ -894,6 +917,29 @@ fn client_with_replies(replies: impl IntoIterator<Item = HttpResponse>) -> (IppC
     (client, fake)
 }
 
+fn confirmed_credit(initial: bool) -> Value {
+    let mut credit = named_fixture("succeeded");
+    credit["mode"] = json!("credit");
+    credit["options"] = named_fixture("credit-open")["options"].clone();
+    let receipt = &mut credit["receipt"];
+    receipt["creditId"] = json!("credit_test");
+    receipt["creditStatus"] = json!("active");
+    receipt["owner"] = receipt["protocolAddress"].clone();
+    receipt["grantId"] = json!("1");
+    receipt["verificationBlock"] =
+        json!({"number": "1", "hash": receipt["blockHash"], "timestamp": receipt["completedAt"]});
+    receipt["expiresAt"] = json!("2027-11-17T08:00:00Z");
+    if initial {
+        receipt["initialPayment"] = json!({
+            "noteCommitment": format!("0x{}", "02".repeat(32)),
+            "grossAmount": "6", "netAmount": "5", "feeAmount": "1",
+            "feeRecipient": receipt["owner"]
+        });
+        credit["options"][0]["credit"]["initialPayment"] = json!({"amount": "5"});
+    }
+    credit
+}
+
 #[test]
 fn provisional_evidence_requires_a_successful_session_with_a_receipt() {
     let provisional = provisional_session();
@@ -910,28 +956,9 @@ fn provisional_evidence_requires_a_successful_session_with_a_receipt() {
     missing_receipt["receipt"] = Value::Null;
     let mut processing = unsuccessful_session("processing");
     processing["evidenceStatus"] = json!("provisional");
-    let mut credit = named_fixture("credit-open");
-    credit["status"] = json!("succeeded");
-    credit["activeRequestId"] = provisional["activeRequestId"].clone();
-    credit["links"] = provisional["links"].clone();
-    let mut receipt = provisional["receipt"].clone();
-    receipt["creditId"] = json!("credit_test");
-    receipt["creditStatus"] = json!("active");
-    receipt["owner"] = receipt["protocolAddress"].clone();
-    receipt["grantId"] = json!("1");
-    receipt["verificationBlock"] =
-        json!({"number": "1", "hash": receipt["blockHash"], "timestamp": receipt["completedAt"]});
-    receipt["expiresAt"] = json!("2027-11-17T08:00:00Z");
-    credit["receipt"] = receipt;
-    credit["evidenceStatus"] = json!("confirmed");
-    assert!(parse_payment_session(credit.clone(), None).is_ok());
+    assert!(parse_payment_session(confirmed_credit(false), None).is_ok());
+    let mut credit = confirmed_credit(true);
     credit["evidenceStatus"] = json!("provisional");
-    credit["options"][0]["credit"]["initialPayment"] = json!({"amount": "5"});
-    credit["receipt"]["initialPayment"] = json!({
-        "noteCommitment": format!("0x{}", "02".repeat(32)),
-        "grossAmount": "6", "netAmount": "5", "feeAmount": "1",
-        "feeRecipient": credit["receipt"]["owner"]
-    });
     let mut extended = credit.clone();
     extended["receipt"]["verificationBlock"]["extra"] = json!(1);
     extended["receipt"]["initialPayment"]["extra"] = json!(true);
@@ -946,6 +973,163 @@ fn provisional_evidence_requires_a_successful_session_with_a_receipt() {
             Err(Error::InvalidMessage)
         ));
     }
+}
+
+#[tokio::test]
+async fn changing_extensions_preserve_frozen_terms_from_402_to_confirmation() {
+    let checkout = parse_checkout(named_fixture("checkout")).unwrap();
+    let location = "https://connect.invisipay.fi/from-confirm";
+    for (mode, initial) in [("payment", false), ("credit", false), ("credit", true)] {
+        let confirmed = if mode == "payment" {
+            named_fixture("succeeded")
+        } else {
+            confirmed_credit(initial)
+        };
+        let mut open = named_fixture(&format!("{mode}-open"));
+        open["options"] = confirmed["options"].clone();
+        let mut request = named_fixture(&format!("{mode}-request"));
+        if initial {
+            request["credit"]["initialPayment"] =
+                open["options"][0]["credit"]["initialPayment"].clone();
+        }
+        let mut active = open.clone();
+        active["status"] = request["status"].clone();
+        active["activeRequestId"] = request["requestId"].clone();
+        active["links"] = confirmed["links"].clone();
+        let mut processing = active.clone();
+        processing["status"] = json!("processing");
+        let mut provisional = confirmed.clone();
+        provisional["evidenceStatus"] = json!("provisional");
+
+        let mut changed = extended(&request, 3);
+        if mode == "payment" {
+            changed["payment"]["recipient"]["identity"] = json!(format!("0x{}", "02".repeat(32)));
+        } else if initial {
+            changed["credit"]["initialPayment"]["amount"] = json!("6");
+        } else {
+            changed["credit"]["singleLimit"] = json!("1");
+        }
+        assert!(parse_payment_request(changed.clone(), None).is_ok());
+
+        let session = parse_payment_session(extended(&open, 1), None).unwrap();
+        let mut required = payment_required_response(&session, &checkout).unwrap();
+        assert_eq!(parse_json(&required.body).unwrap(), open);
+        required.body = serde_json::to_vec(&extended(&open, 2)).unwrap();
+        let mut confirm = reply(extended(&request, 1));
+        confirm.status = 201;
+        confirm.headers.insert("Location".into(), location.into());
+        let ack = json!({
+            "ippVersion": 1, "type": "credential_acknowledgement", "status": "accepted",
+            "sessionId": request["sessionId"], "requestId": request["requestId"]
+        });
+        let mut accepted = reply(extended(&ack, 1));
+        accepted.status = 202;
+        let fake = Arc::new(Fake::default());
+        fake.replies.lock().unwrap().extend([
+            reply(open.clone()),
+            confirm,
+            reply(extended(&request, 2)),
+            reply(extended(&active, 1)),
+            reply(changed),
+            reply(request.clone()),
+            accepted,
+            reply(extended(&processing, 2)),
+            reply(extended(&provisional, 3)),
+            reply(confirmed.clone()),
+        ]);
+        let mut client = IppClient::from_payment_required_with_transport(
+            required,
+            fake.clone(),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert_eq!(client.read_session(None).await.unwrap().into_value(), open);
+        let selected = client.confirm("base_usdc", "one", None).await.unwrap();
+        assert_eq!(selected.as_value(), &request);
+        assert_eq!(client.read_request(None).await.unwrap(), selected);
+        assert_eq!(
+            client.read_session(None).await.unwrap().into_value(),
+            active
+        );
+        assert!(matches!(
+            client.read_request(None).await,
+            Err(Error::InvalidMessage)
+        ));
+        let current = client.read_request(None).await.unwrap();
+        assert_eq!(current, selected);
+        let proof = named_fixture(&format!("{mode}-credential"));
+        let credential = parse_credential(proof.clone(), Some(&current)).unwrap();
+        let result = client
+            .submit_credential(&credential, None, None)
+            .await
+            .unwrap();
+        assert_eq!(result.into_value(), ack);
+        let settled = client
+            .wait_for_result(Duration::from_millis(1), Duration::from_secs(1), None)
+            .await
+            .unwrap();
+        assert_eq!(settled.into_value(), confirmed);
+
+        let calls = fake.calls.lock().unwrap();
+        let session_url = checkout.session_url();
+        let current_url = active["links"]["request"]["href"].as_str().unwrap();
+        assert_eq!(
+            calls
+                .iter()
+                .map(|c| (c.method.as_str(), c.url.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("GET", session_url),
+                ("POST", open["links"]["confirm"]["href"].as_str().unwrap()),
+                ("GET", location),
+                ("GET", session_url),
+                ("GET", current_url),
+                ("GET", current_url),
+                (
+                    "POST",
+                    request["links"]["credentials"]["href"].as_str().unwrap()
+                ),
+                ("GET", session_url),
+                ("GET", session_url),
+                ("GET", session_url),
+            ]
+        );
+        assert_eq!(
+            parse_json(calls[1].body.as_deref().unwrap()).unwrap(),
+            json!({"optionId": "base_usdc"})
+        );
+        assert_eq!(
+            parse_json(calls[6].body.as_deref().unwrap()).unwrap(),
+            proof
+        );
+    }
+}
+
+#[tokio::test]
+async fn polling_retries_extended_errors_by_get_until_failure() {
+    let busy = json!({
+        "ippVersion": 1, "type": "error",
+        "error": {"code": "busy", "message": "Try again", "retryable": true}
+    });
+    let [limited, unavailable] = [429, 503].map(|status| {
+        let mut response = reply(extended(&busy, 1));
+        response.status = status;
+        response.headers.insert("Retry-After".into(), "0".into());
+        response
+    });
+    let failed = named_fixture("expired-with-exception");
+    let (mut client, fake) =
+        client_with_replies([limited, unavailable, reply(extended(&failed, 2))]);
+    let result = client
+        .wait_for_result(Duration::from_secs(2), Duration::from_secs(1), None)
+        .await
+        .unwrap();
+    assert_eq!(result.into_value(), failed);
+    let calls = fake.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert!(calls
+        .iter()
+        .all(|c| c.method == "GET" && c.url == "https://connect.invisipay.fi/session"));
 }
 
 #[tokio::test]

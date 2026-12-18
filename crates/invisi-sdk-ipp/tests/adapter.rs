@@ -1,5 +1,6 @@
 #![cfg(feature = "invisi")]
 use invisi_sdk_ipp::*;
+use serde_json::json;
 #[test]
 fn adapter_refuses_expired_and_wrong_deployment_before_preparing() {
     let corpus: serde_json::Value =
@@ -50,7 +51,14 @@ fn callback_boundary_preserves_exact_terms_without_executing_a_wallet() {
                 .parse()
                 .unwrap(),
         };
-        let request = parse_payment_request(value.clone(), None).unwrap();
+        let mut extended = value.clone();
+        extended["extra"] = json!(true);
+        extended[mode]["extra"] = json!({"score": -1.5});
+        if mode == "payment" {
+            extended["payment"]["recipient"]["extra"] = json!("ignored");
+        }
+        let request = parse_payment_request(extended, None).unwrap();
+        assert_eq!(request.as_value(), &value);
         let result = prepare_invisi_request_with(
             &request,
             context,
@@ -93,6 +101,7 @@ fn callback_boundary_preserves_exact_terms_without_executing_a_wallet() {
                     details["availableCredit"].as_str().unwrap()
                 );
                 assert_eq!(c.expiry, timestamp(&details["expiresAt"]).unwrap() as u64);
+                assert!(c.payload.is_empty());
                 Ok("credit")
             },
         )
@@ -113,7 +122,7 @@ fn initial_payment_adapter_adds_actual_fee_and_rejects_invalid_fee_or_overflow()
         .find(|c| c["name"] == "credit-request")
         .unwrap();
     let mut value = parse_json(raw["json"].as_str().unwrap().as_bytes()).unwrap();
-    value["credit"]["initialPayment"] = serde_json::json!({"amount":"5"});
+    value["credit"]["initialPayment"] = json!({"amount": "5"});
     let context = invisi_sdk::note::ProtocolContext {
         chain_id: 8453,
         protocol_address: value["credit"]["protocolAddress"]
@@ -122,7 +131,12 @@ fn initial_payment_adapter_adds_actual_fee_and_rejects_invalid_fee_or_overflow()
             .parse()
             .unwrap(),
     };
-    let request = parse_payment_request(value, None).unwrap();
+    let mut extended = value.clone();
+    extended["extra"] = json!(true);
+    extended["credit"]["extra"] = json!({"score": -1.5});
+    extended["credit"]["initialPayment"]["extra"] = json!({"amount": "99"});
+    let request = parse_payment_request(extended, None).unwrap();
+    assert_eq!(request.as_value(), &value);
     let prepare = |fee| {
         prepare_invisi_request_with(
             &request,
@@ -133,6 +147,7 @@ fn initial_payment_adapter_adds_actual_fee_and_rejects_invalid_fee_or_overflow()
             |c| {
                 let payment = c.initial_payment.unwrap();
                 assert_eq!(payment.net_amount, Some(U256::from(5)));
+                assert!(payment.payload.is_empty());
                 Ok(payment.amount)
             },
         )

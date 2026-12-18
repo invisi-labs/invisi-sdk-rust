@@ -71,6 +71,43 @@ fn exact_https_links_reject_normalization_and_secrets() {
     assert!(api_url("https://evil.example/custom", Some("https://example.com")).is_err());
 }
 #[test]
+fn merchant_logo_is_optional_and_does_not_require_the_session_origin() {
+    let session = fixture("payment-open");
+    let origin = Some("https://connect.invisipay.fi");
+    let logo = "https://cdn.example/store.png";
+    let mut value = session.clone();
+    value["merchant"]["logoUrl"] = json!(logo);
+    value["merchant"]["extra"] = json!(true);
+    let parsed = parse_payment_session(value.clone(), origin).unwrap();
+    assert_eq!(parsed.merchant_logo_url(), Some(logo));
+    assert_eq!(parsed.as_value()["merchant"]["logoUrl"], logo);
+    assert!(parsed.as_value()["merchant"].get("extra").is_none());
+
+    for bad in [
+        Value::Null,
+        json!(""),
+        json!(42),
+        json!({}),
+        json!("/logo.png"),
+        json!("http://cdn.example/logo.png"),
+        json!("https://user:pass@cdn.example/logo.png"),
+        json!("https://:8080/logo"),
+        json!("https://cdn.example/%ZZ"),
+        json!(format!("{logo}?v=1")),
+        json!(format!("{logo}#icon")),
+        json!(format!("{logo}?")),
+        json!(format!("{logo}#")),
+    ] {
+        value["merchant"]["logoUrl"] = bad;
+        let parsed = parse_payment_session(value.clone(), origin).unwrap();
+        assert_eq!(parsed.merchant_logo_url(), None);
+        assert_eq!(parsed.as_value(), &session);
+    }
+    value["merchant"] = json!({"logoUrl": logo});
+    assert!(parse_payment_session(value, origin).is_err());
+}
+
+#[test]
 fn checkout_input_enforces_terms_and_allows_expired_replay() {
     let input = json!({"ippVersion":1,"mode":"payment","expiresAt":"2000-01-01T00:00:00Z","options":[{"id":"p","method":"invisi","network":"eip155:1","asset":{"address":format!("0x{}", "01".repeat(20)),"symbol":"USDC","decimals":6},"amount":"1"}]});
     assert!(parse_checkout_input(input.clone()).is_ok());

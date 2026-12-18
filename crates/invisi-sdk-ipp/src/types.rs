@@ -177,6 +177,9 @@ impl CheckoutInput {
     }
 }
 impl PaymentSession {
+    pub fn merchant_logo_url(&self) -> Option<&str> {
+        self.0["merchant"]["logoUrl"].as_str()
+    }
     pub fn return_url(&self) -> Option<&str> {
         self.0["returnUrl"].as_str()
     }

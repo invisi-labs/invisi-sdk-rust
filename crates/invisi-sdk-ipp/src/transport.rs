@@ -226,6 +226,14 @@ impl Http {
         Ok((value, response))
     }
 }
+fn filter_logo_secret(session: &mut PaymentSession, secret: &str) {
+    if return_url_without_secret(session.merchant_logo_url(), secret).is_err() {
+        if let Some(merchant) = session.0["merchant"].as_object_mut() {
+            merchant.remove("logoUrl");
+        }
+    }
+}
+
 pub struct IppClient {
     url: String,
     token: String,
@@ -338,8 +346,9 @@ impl IppClient {
         let (url, token) = parse_checkout_entry(&checkout)?;
         check(url == session_url)?;
         let mut c = Self::with_transport(&url, &token, transport, timeout)?;
-        let session = parse_payment_session(parse_json(&response.body)?, Some(&c.origin))?;
+        let mut session = parse_payment_session(parse_json(&response.body)?, Some(&c.origin))?;
         c.safe_session(&session, None)?;
+        filter_logo_secret(&mut session, &token);
         c.request_url = session.0["links"]["request"]["href"]
             .as_str()
             .map(str::to_owned);
@@ -369,15 +378,15 @@ impl IppClient {
             .http
             .send(&self.url, &self.token, "GET", None, None, cancel, &[200])
             .await?;
-        let s = parse_payment_session(value, Some(&self.origin))?;
+        let mut s = parse_payment_session(value, Some(&self.origin))?;
         self.safe_session(&s, self.request.as_ref())?;
         if let Some(old) = &self.session {
+            check(old.0["merchant"]["name"] == s.0["merchant"]["name"])?;
             for k in [
                 "sessionId",
                 "mode",
                 "createdAt",
                 "expiresAt",
-                "merchant",
                 "description",
                 "returnUrl",
                 "options",
@@ -398,7 +407,11 @@ impl IppClient {
             if !s.0["receipt"].is_null() {
                 crate::validation::assert_receipt_matches_request(&s.0["receipt"], r)?;
             }
+            if let Some(key) = r.0["credit"]["creditSharedKey"].as_str() {
+                filter_logo_secret(&mut s, key);
+            }
         }
+        filter_logo_secret(&mut s, &self.token);
         self.retry_after =
             retry_after(header(&response.headers, "retry-after").map(String::as_str));
         self.request_url = s.0["links"]["request"]["href"]
@@ -434,6 +447,11 @@ impl IppClient {
             terminal(&old.0, &r.0)?;
         }
         self.option = Some(text(&r.0["optionId"])?.into());
+        if let (Some(session), Some(key)) =
+            (&mut self.session, r.0["credit"]["creditSharedKey"].as_str())
+        {
+            filter_logo_secret(session, key);
+        }
         self.request = Some(r.clone());
         Ok(r)
     }
@@ -589,15 +607,16 @@ pub fn payment_required_response(
     let origin = api_url(text(&c.0["sessionUrl"])?, None)?
         .origin()
         .ascii_serialization();
-    let s = parse_payment_session(session.0.clone(), Some(&origin))?;
+    let mut s = parse_payment_session(session.0.clone(), Some(&origin))?;
     check(
         s.0["expiresAt"] == c.0["expiresAt"]
             && s.0["status"] != "succeeded"
             && s.0["status"] != "failed",
     )?;
-    if s.return_url().is_some() {
+    if s.return_url().is_some() || s.merchant_logo_url().is_some() {
         let (_, token) = parse_checkout_entry(c.checkout_url())?;
         return_url_without_secret(s.return_url(), &token)?;
+        filter_logo_secret(&mut s, &token);
     }
     Ok(HttpResponse {
         status: 402,
@@ -698,4 +717,53 @@ fn header<'a>(headers: &'a BTreeMap<String, String>, name: &str) -> Option<&'a S
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(name))
         .map(|(_, v)| v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_logo_is_filtered_only_against_known_secrets() {
+        let corpus = parse_json(include_bytes!("../tests/fixtures/ipp-wire-vectors.json")).unwrap();
+        let fixture = |name: &str| {
+            let case = corpus["cases"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["name"] == name)
+                .unwrap();
+            parse_json(case["json"].as_str().unwrap().as_bytes()).unwrap()
+        };
+        let checkout = parse_checkout(fixture("checkout")).unwrap();
+        let (_, token) = parse_checkout_entry(checkout.checkout_url()).unwrap();
+        let clean = fixture("credit-open");
+        let mut session = clean.clone();
+        let logo = |secret: &str| {
+            json!(format!(
+                "https://cdn.example/%{:02x}{}.png",
+                secret.as_bytes()[0],
+                &secret[1..]
+            ))
+        };
+        session["merchant"]["logoUrl"] = logo(&token);
+        let parsed = parse_payment_session(session, None).unwrap();
+        let mut response = payment_required_response(&parsed, &checkout).unwrap();
+        assert_eq!(parse_json(&response.body).unwrap(), clean);
+        response.body = serde_json::to_vec(&parsed).unwrap();
+        let mut client = IppClient::from_payment_required(response).unwrap();
+        assert_eq!(client.session.as_ref().unwrap().as_value(), &clean);
+
+        let request = fixture("credit-request");
+        let mut session = clean.clone();
+        session["merchant"]["logoUrl"] =
+            logo(request["credit"]["creditSharedKey"].as_str().unwrap());
+        client.session = Some(parse_payment_session(session.clone(), None).unwrap());
+        let mut changed = request.clone();
+        changed["credit"]["singleLimit"] = json!("1");
+        assert!(client.accept(changed).is_err());
+        assert_eq!(client.session.as_ref().unwrap().as_value(), &session);
+        client.accept(request).unwrap();
+        assert_eq!(client.session.unwrap().into_value(), clean);
+    }
 }

@@ -640,8 +640,20 @@ pub fn parse_payment_session(v: Value, origin: Option<&str>) -> Result<crate::Pa
     let m = mode(&v)?;
     text(&v["sessionId"])?;
     status(&v, true)?;
-    object(&mut v["merchant"], &["name"], &[], Discard)?;
-    text(&v["merchant"]["name"])?;
+    let merchant = &mut v["merchant"];
+    object(merchant, &["name"], &["logoUrl"], Discard)?;
+    text(&merchant["name"])?;
+    if let Some(logo) = merchant.get("logoUrl") {
+        if !logo
+            .as_str()
+            .is_some_and(|s| !s.contains('?') && api_url(s, None).is_ok())
+        {
+            merchant
+                .as_object_mut()
+                .ok_or(Error::InvalidMessage)?
+                .remove("logoUrl");
+        }
+    }
     if let Some(address) = v.get("returnUrl") {
         return_url(address)?;
     }

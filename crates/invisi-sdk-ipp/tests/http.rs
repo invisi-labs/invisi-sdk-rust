@@ -356,6 +356,58 @@ async fn return_url_survives_402_and_authenticated_reads_without_being_requested
 }
 
 #[tokio::test]
+async fn merchant_logo_can_change_across_402_and_reads_but_name_is_frozen() {
+    let checkout = parse_checkout(fixture("checkout")).unwrap();
+    let (_, token) = parse_checkout_entry(checkout.checkout_url()).unwrap();
+    let session = fixture("session");
+    let with_logo = |path: &str| {
+        let mut value = session.clone();
+        value["merchant"]["logoUrl"] = json!(format!("https://cdn.example/{path}.png"));
+        value
+    };
+    let first = parse_payment_session(with_logo("one"), None).unwrap();
+    let response = payment_required_response(&first, &checkout).unwrap();
+    assert_eq!(parse_json(&response.body).unwrap(), with_logo("one"));
+    let mut renamed = with_logo("one");
+    renamed["merchant"]["name"] = json!("Other Store");
+    let fake = Arc::new(Fake::default());
+    fake.replies.lock().unwrap().extend([
+        reply(with_logo("two")),
+        reply(session.clone()),
+        reply(with_logo("one")),
+        reply(with_logo(&token)),
+        reply(renamed),
+    ]);
+    let mut client = IppClient::from_payment_required_with_transport(
+        response,
+        fake.clone(),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    for expected in [
+        with_logo("two"),
+        session.clone(),
+        with_logo("one"),
+        session.clone(),
+    ] {
+        assert_eq!(
+            client.read_session(None).await.unwrap().into_value(),
+            expected
+        );
+    }
+    assert!(matches!(
+        client.read_session(None).await,
+        Err(Error::InvalidMessage)
+    ));
+    assert!(fake
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|call| call.method == "GET" && call.url == checkout.session_url()));
+}
+
+#[tokio::test]
 async fn return_url_rejects_session_token_in_402_and_authenticated_reads() {
     let checkout = parse_checkout(fixture("checkout")).unwrap();
     let (_, token) = parse_checkout_entry(checkout.checkout_url()).unwrap();
@@ -996,6 +1048,10 @@ async fn changing_extensions_preserve_frozen_terms_from_402_to_confirmation() {
         active["status"] = request["status"].clone();
         active["activeRequestId"] = request["requestId"].clone();
         active["links"] = confirmed["links"].clone();
+        let mut refreshed = extended(&active, 1);
+        if let Some(key) = request["credit"]["creditSharedKey"].as_str() {
+            refreshed["merchant"]["logoUrl"] = json!(format!("https://cdn.example/{key}.png"));
+        }
         let mut processing = active.clone();
         processing["status"] = json!("processing");
         let mut provisional = confirmed.clone();
@@ -1029,7 +1085,7 @@ async fn changing_extensions_preserve_frozen_terms_from_402_to_confirmation() {
             reply(open.clone()),
             confirm,
             reply(extended(&request, 2)),
-            reply(extended(&active, 1)),
+            reply(refreshed),
             reply(changed),
             reply(request.clone()),
             accepted,

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.3.13
+
+- Ignore unknown fields in IPP responses while keeping input validation strict. Validate numeric limits per field.
+- Expose the optional merchant logo URL through `PaymentSession::merchant_logo_url()`.
+
 ## 1.3.12
 
 - Constrain the shared Protocol crate to the validated `syn-solidity` 1.7.3 dependency so fresh registry consumers of Alloy 1.5.7 avoid incompatible Syn 3 AST types introduced by newer upstream releases. Existing locked dependency versions remain unchanged.

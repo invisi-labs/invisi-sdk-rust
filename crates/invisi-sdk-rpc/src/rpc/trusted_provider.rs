@@ -222,6 +222,10 @@ impl<T: RpcTransport> RpcTransport for TrustedTransport<T> {
     }
 }
 impl<T: RpcTransport> CanonicalChain for TrustedProvider<T> {
+    fn trusts_compact_events(&self, deployment: &ProtocolDeployment) -> bool {
+        self.validates_deployment_on_block_read(deployment)
+    }
+
     fn validates_deployment_on_block_read(&self, deployment: &ProtocolDeployment) -> bool {
         &self.ethereum.rpc.transport.deployment == deployment
     }

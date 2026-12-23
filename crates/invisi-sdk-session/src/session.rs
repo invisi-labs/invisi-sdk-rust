@@ -94,6 +94,30 @@ pub struct WalletState {
     pub invalidated: bool,
     #[serde(default)]
     pub discovery_ranges: Vec<crate::public_history::CoverageRange>,
+    /// At least one private discovery interval relies on compact events.
+    /// Receipt-backed discovery must rebuild this inventory explicitly.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compact_history: bool,
+    /// Highest locally processed compact endpoint, used to restore an
+    /// evicted public checkpoint. A receipt-only interval cannot set this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_verified_height: Option<u64>,
+    /// Highest authenticated index target on the current branch. This can be
+    /// ahead of all processed events and must never be used as coverage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_indexed_head: Option<CanonicalBlock>,
+    /// Verified native finality on this wallet's observed branch. Older
+    /// coverage metadata cannot establish this checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_checkpoint: Option<CanonicalBlock>,
+    /// Distinct external payment outcomes beyond the discovery endpoints.
+    /// Missing on older wallets until the archive is indexed once online.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncovered_outcomes: Option<Vec<CanonicalBlock>>,
+    /// First committed wallet revision of this rebuild. Older archived
+    /// discoveries remain historical until independently rediscovered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery_reset_revision: Option<u64>,
     #[serde(default)]
     pub unresolved_deliveries: BTreeMap<String, UnresolvedDelivery>,
     #[serde(default)]
@@ -127,6 +151,12 @@ impl Default for WalletState {
             unresolved_deliveries: BTreeMap::new(),
             unresolved_delivery_count: None,
             discovery_ranges: vec![],
+            compact_history: false,
+            compact_verified_height: None,
+            compact_indexed_head: None,
+            compact_checkpoint: None,
+            uncovered_outcomes: Some(Vec::new()),
+            discovery_reset_revision: None,
             public_history_generation: None,
             recovery_boundary: None,
             credit_replay_from: None,
@@ -283,6 +313,29 @@ impl WalletSession {
                         public.generation
                     });
             if generation != public.generation && !state.invalidated {
+                if state.compact_history {
+                    // A replaced cache starts at generation one. Its counter
+                    // alone provides no evidence that the wallet's branch was
+                    // detached. Rebind only after checking the private headers.
+                    if public.generation == 1 && public.reorg_from.is_none() {
+                        return Ok(());
+                    }
+                    if history
+                        .store
+                        .compact_rewind(&history.scope, public.generation)?
+                        .is_some()
+                    {
+                        // A replacement cache may reuse a generation and have
+                        // an unrelated rollback boundary. Never substitute that
+                        // hash for an endpoint authenticated by this wallet.
+                        let checkpoint = state.compact_checkpoint;
+                        return self.rewind_compact_wallet(
+                            state.revision,
+                            checkpoint,
+                            Some(public.generation),
+                        );
+                    }
+                }
                 self.invalidate_reorg_from(
                     public.reorg_from.unwrap_or(self.source.deployment_start()),
                 )?;
@@ -298,7 +351,7 @@ impl WalletSession {
     }
     pub fn snapshot(&self) -> Result<WalletState> {
         self.fence_public_history()?;
-        let state = self.store.snapshot(&self.scope.key())?;
+        let mut state = self.store.snapshot(&self.scope.key())?;
         if state.format_version != 2
             || state
                 .scope
@@ -320,6 +373,7 @@ impl WalletSession {
             .map_err(|_| "wallet validation cache poisoned")?
             == Some(digest)
         {
+            state.rebuild_reservations();
             return Ok(state);
         }
         for (commitment, stored) in &state.notes {
@@ -394,6 +448,9 @@ impl WalletSession {
             .validated_snapshot
             .lock()
             .map_err(|_| "wallet validation cache poisoned")? = Some(digest);
+        // A previous client may have cleared the visible reservation while
+        // abandoning one of several claims. Restore it on the very first read.
+        state.rebuild_reservations();
         Ok(state)
     }
     fn recover_store_reorg(&self, from: u64) -> Result<()> {
@@ -402,6 +459,8 @@ impl WalletSession {
         self.store.recover_reorg(&scope, from)
     }
     pub(crate) fn commit(&self, mut next: WalletState) -> Result<()> {
+        next.index_outcomes();
+        next.rebuild_reservations();
         next.scope = Some(self.scope.clone());
         let revision = next.revision;
         let scope = self.scope.key();
@@ -544,12 +603,7 @@ impl WalletSession {
         state.discovery_through = None;
         for operation in state.operations.values_mut() {
             if !self.terminal_is_canonical(operation) {
-                operation.status = OperationStatus::Reorged;
-                operation.resolved_at = None;
-                operation.generation = operation
-                    .generation
-                    .checked_add(1)
-                    .ok_or("operation generation exhausted")?;
+                operation.mark_reorged(true)?;
             }
         }
         self.commit(state)

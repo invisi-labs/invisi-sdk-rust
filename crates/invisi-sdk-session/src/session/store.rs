@@ -96,6 +96,20 @@ pub trait WalletStore: Send + Sync {
     ) -> Result<WalletRecordPage> {
         Err("wallet store does not support record paging".into())
     }
+    /// Atomically replace a rewound compact inventory and remove orphaned
+    /// archived discoveries. The operation journal must survive intact.
+    fn commit_compact_rewind(
+        &self,
+        scope: &str,
+        expected: u64,
+        next: WalletState,
+        _from: u64,
+    ) -> Result<()> {
+        if self.supports_history_paging() {
+            return Err("paged store needs atomic compact rewind support".into());
+        }
+        self.compare_and_swap(scope, expected, next)
+    }
     fn recover_reorg(&self, _scope: &str, _from_block: u64) -> Result<()> {
         Ok(())
     }

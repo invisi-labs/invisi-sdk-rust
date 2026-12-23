@@ -237,6 +237,11 @@ impl RecordWalletStore {
             .collect()
     }
     fn cold(record: &WalletRecord, state: &WalletState) -> bool {
+        // After a rollback even a previously spent Note may be unspent.
+        // Keep restored records active until the first canonical refresh.
+        if state.compact_history && state.observed_through.is_none() {
+            return false;
+        }
         match record {
             WalletRecord::Note(n) => n.spent && n.reserved_by.is_none(),
             WalletRecord::Credit(c) => {
@@ -341,11 +346,14 @@ impl WalletStore for RecordWalletStore {
     ) -> Result<WalletRecordPage> {
         let prefix = format!("{}archive/", self.base(scope));
         super::validate_page(&prefix, after, limit)?;
-        if let Some(m) = self.layout(scope)? {
+        let reset_revision = if let Some(m) = self.layout(scope)? {
             if self.records.count(&prefix)? != m.archive_count {
                 return Err("wallet archive count mismatch".into());
             }
-        }
+            m.state.discovery_reset_revision
+        } else {
+            None
+        };
 
         let rows = self
             .records
@@ -360,8 +368,17 @@ impl WalletStore for RecordWalletStore {
             {
                 return Err("archive locator binding mismatch".into());
             }
+            // The locator and row are authenticated and written in the same
+            // batch. A private reset need not change the shared generation.
+            // Never apply this discovery fence to the operation journal.
+            let stale = !matches!(row.record, WalletRecord::Operation(_))
+                && reset_revision.is_some_and(|start| value.revision < start);
             entries.push(WalletRecordEntry {
-                public_history_generation: row.public_history_generation,
+                public_history_generation: if stale {
+                    None
+                } else {
+                    row.public_history_generation
+                },
                 cursor: key,
                 record: row.record,
             });
@@ -376,7 +393,140 @@ impl WalletStore for RecordWalletStore {
             next_cursor,
         })
     }
-    fn compare_and_swap(&self, scope: &str, expected: u64, mut next: WalletState) -> Result<()> {
+    fn compare_and_swap(&self, scope: &str, expected: u64, next: WalletState) -> Result<()> {
+        self.write_wallet(scope, expected, next, None)
+    }
+    fn commit_compact_rewind(
+        &self,
+        scope: &str,
+        expected: u64,
+        next: WalletState,
+        from: u64,
+    ) -> Result<()> {
+        self.write_wallet(scope, expected, next, Some(from))
+    }
+    fn recover_reorg(&self, scope: &str, from_block: u64) -> Result<()> {
+        let _write = self.begin_mutation(scope)?;
+        let mut state = self.snapshot(scope)?;
+        let previous = state.unresolved_deliveries.len();
+        state
+            .unresolved_deliveries
+            .retain(|_, candidate| candidate.receipt.block.number < from_block);
+        if state.unresolved_deliveries.len() != previous {
+            state.unresolved_delivery_count = Some(state.unresolved_deliveries.len());
+            let revision = state.revision;
+            self.compare_and_swap(scope, revision, state)?;
+        }
+        // Restore externalized locks before deleting any cold inputs from the affected range.
+        let mut after = None;
+        loop {
+            let page = self.history_page(scope, after.as_deref(), 100)?;
+            for entry in page.entries {
+                if let WalletRecord::Operation(mut op) = entry.record {
+                    if op.externalized
+                        && op
+                            .resolved_at
+                            .as_ref()
+                            .is_some_and(|b| b.number >= from_block)
+                    {
+                        let mut state = self.snapshot(scope)?;
+                        op.mark_reorged(true)?;
+                        let id = op.id.clone();
+                        for input in &op.inputs {
+                            for rid in if input.starts_with("credit:") {
+                                vec![format!("{input}:Owner"), format!("{input}:Spender")]
+                            } else {
+                                vec![input.clone()]
+                            } {
+                                if let Some(m) = self.layout(scope)? {
+                                    let key = self.row_key(scope, &m.salt, &rid);
+                                    if let Some(value) = self.records.read(&key)? {
+                                        let mut row: Row = self.decode(&key, &value)?;
+                                        match &mut row.record {
+                                            WalletRecord::Note(n) => {
+                                                n.reserved_by = Some(id.clone())
+                                            }
+                                            WalletRecord::Credit(c) => {
+                                                c.reserved_by = Some(id.clone())
+                                            }
+                                            _ => {}
+                                        }
+                                        Self::insert(&mut state, &rid, row.record)?;
+                                    }
+                                }
+                            }
+                        }
+                        state.operations.insert(id, op);
+                        let revision = state.revision;
+                        self.compare_and_swap(scope, revision, state)?;
+                    }
+                }
+            }
+            match page.next_cursor {
+                Some(c) => after = Some(c),
+                None => break,
+            }
+        }
+        let mut after = None;
+        loop {
+            let page = self.history_page(scope, after.as_deref(), 100)?;
+            for entry in page.entries {
+                let orphan = match &entry.record {
+                    WalletRecord::Note(n) => n.block.number >= from_block,
+                    WalletRecord::Credit(c) => c.block.number >= from_block,
+                    WalletRecord::Operation(o) => {
+                        !o.externalized
+                            && o.resolved_at
+                                .as_ref()
+                                .is_some_and(|b| b.number >= from_block)
+                    }
+                };
+                if orphan {
+                    let mut m = self.layout(scope)?.ok_or("archive manifest missing")?;
+                    let value = self
+                        .records
+                        .read(&entry.cursor)?
+                        .ok_or("archive locator missing")?;
+                    let loc: Locator = self.decode(&entry.cursor, &value)?;
+                    let expected = m.state.revision;
+                    let revision = expected.checked_add(1).ok_or("wallet revision overflow")?;
+                    m.state.revision = revision;
+                    m.archive_count = m
+                        .archive_count
+                        .checked_sub(1)
+                        .ok_or("archive count mismatch")?;
+                    let root = self.encode(scope, revision, &m)?;
+                    if !self.records.compare_and_swap_batch(
+                        scope,
+                        expected,
+                        &root,
+                        &[(entry.cursor, None), (loc.pointer.key, None)],
+                    )? {
+                        return Err("wallet inventory revision changed".into());
+                    }
+                    continue;
+                }
+            }
+            match page.next_cursor {
+                Some(c) => after = Some(c),
+                None => break,
+            }
+        }
+        Ok(())
+    }
+    fn persistent(&self) -> bool {
+        self.records.persistent()
+    }
+}
+
+impl RecordWalletStore {
+    fn write_wallet(
+        &self,
+        scope: &str,
+        expected: u64,
+        mut next: WalletState,
+        rewind_from: Option<u64>,
+    ) -> Result<()> {
         let _write = self.begin_mutation(scope)?;
         if next.revision != expected || next.format_version != 2 {
             return Err("invalid next wallet state".into());
@@ -409,6 +559,38 @@ impl WalletStore for RecordWalletStore {
         let mut archive_count = old.as_ref().map_or(0, |m| m.archive_count);
         let mut active = BTreeMap::new();
         let mut writes = BTreeMap::<String, Option<EncryptedRecord>>::new();
+        if let Some(from) = rewind_from {
+            // Archive rows not present in an ordinary snapshot are normally
+            // untouched. Remove detached discoveries in the same manifest CAS
+            // as the restored locks, including cold inputs of old operations.
+            let mut after = None;
+            loop {
+                let page = self.history_page(scope, after.as_deref(), 100)?;
+                for entry in page.entries {
+                    if matches!(entry.record, WalletRecord::Operation(_))
+                        || Self::height(&entry.record) < from
+                    {
+                        continue;
+                    }
+                    let value = self
+                        .records
+                        .read(&entry.cursor)?
+                        .ok_or("archive locator missing")?;
+                    let loc: Locator = self.decode(&entry.cursor, &value)?;
+                    if !entries.contains_key(&loc.id) {
+                        writes.insert(entry.cursor, None);
+                        writes.insert(loc.pointer.key, None);
+                        archive_count = archive_count
+                            .checked_sub(1)
+                            .ok_or("archive count mismatch")?;
+                    }
+                }
+                after = page.next_cursor;
+                if after.is_none() {
+                    break;
+                }
+            }
+        }
         if let Some(old) = &old {
             for (id, p) in &old.active {
                 if !entries.contains_key(id) {
@@ -508,122 +690,5 @@ impl WalletStore for RecordWalletStore {
             return Err("wallet inventory revision changed".into());
         }
         Ok(())
-    }
-    fn recover_reorg(&self, scope: &str, from_block: u64) -> Result<()> {
-        let _write = self.begin_mutation(scope)?;
-        let mut state = self.snapshot(scope)?;
-        let previous = state.unresolved_deliveries.len();
-        state
-            .unresolved_deliveries
-            .retain(|_, candidate| candidate.receipt.block.number < from_block);
-        if state.unresolved_deliveries.len() != previous {
-            state.unresolved_delivery_count = Some(state.unresolved_deliveries.len());
-            let revision = state.revision;
-            self.compare_and_swap(scope, revision, state)?;
-        }
-        // Restore externalized locks before deleting any cold inputs from the affected range.
-        let mut after = None;
-        loop {
-            let page = self.history_page(scope, after.as_deref(), 100)?;
-            for entry in page.entries {
-                if let WalletRecord::Operation(mut op) = entry.record {
-                    if op.externalized
-                        && op
-                            .resolved_at
-                            .as_ref()
-                            .is_some_and(|b| b.number >= from_block)
-                    {
-                        let mut state = self.snapshot(scope)?;
-                        op.status = super::super::OperationStatus::Reorged;
-                        op.resolved_at = None;
-                        op.generation = op
-                            .generation
-                            .checked_add(1)
-                            .ok_or("operation generation exhausted")?;
-                        let id = op.id.clone();
-                        for input in &op.inputs {
-                            for rid in if input.starts_with("credit:") {
-                                vec![format!("{input}:Owner"), format!("{input}:Spender")]
-                            } else {
-                                vec![input.clone()]
-                            } {
-                                if let Some(m) = self.layout(scope)? {
-                                    let key = self.row_key(scope, &m.salt, &rid);
-                                    if let Some(value) = self.records.read(&key)? {
-                                        let mut row: Row = self.decode(&key, &value)?;
-                                        match &mut row.record {
-                                            WalletRecord::Note(n) => {
-                                                n.reserved_by = Some(id.clone())
-                                            }
-                                            WalletRecord::Credit(c) => {
-                                                c.reserved_by = Some(id.clone())
-                                            }
-                                            _ => {}
-                                        }
-                                        Self::insert(&mut state, &rid, row.record)?;
-                                    }
-                                }
-                            }
-                        }
-                        state.operations.insert(id, op);
-                        let revision = state.revision;
-                        self.compare_and_swap(scope, revision, state)?;
-                    }
-                }
-            }
-            match page.next_cursor {
-                Some(c) => after = Some(c),
-                None => break,
-            }
-        }
-        let mut after = None;
-        loop {
-            let page = self.history_page(scope, after.as_deref(), 100)?;
-            for entry in page.entries {
-                let orphan = match &entry.record {
-                    WalletRecord::Note(n) => n.block.number >= from_block,
-                    WalletRecord::Credit(c) => c.block.number >= from_block,
-                    WalletRecord::Operation(o) => {
-                        !o.externalized
-                            && o.resolved_at
-                                .as_ref()
-                                .is_some_and(|b| b.number >= from_block)
-                    }
-                };
-                if orphan {
-                    let mut m = self.layout(scope)?.ok_or("archive manifest missing")?;
-                    let value = self
-                        .records
-                        .read(&entry.cursor)?
-                        .ok_or("archive locator missing")?;
-                    let loc: Locator = self.decode(&entry.cursor, &value)?;
-                    let expected = m.state.revision;
-                    let revision = expected.checked_add(1).ok_or("wallet revision overflow")?;
-                    m.state.revision = revision;
-                    m.archive_count = m
-                        .archive_count
-                        .checked_sub(1)
-                        .ok_or("archive count mismatch")?;
-                    let root = self.encode(scope, revision, &m)?;
-                    if !self.records.compare_and_swap_batch(
-                        scope,
-                        expected,
-                        &root,
-                        &[(entry.cursor, None), (loc.pointer.key, None)],
-                    )? {
-                        return Err("wallet inventory revision changed".into());
-                    }
-                    continue;
-                }
-            }
-            match page.next_cursor {
-                Some(c) => after = Some(c),
-                None => break,
-            }
-        }
-        Ok(())
-    }
-    fn persistent(&self) -> bool {
-        self.records.persistent()
     }
 }

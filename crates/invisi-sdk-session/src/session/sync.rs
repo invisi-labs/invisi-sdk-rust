@@ -1,4 +1,6 @@
 use super::*;
+mod branch;
+mod compact;
 use crate::{
     protocol::{self, InvisiCore as P},
     public_history::CancellationToken,
@@ -8,12 +10,19 @@ use crate::{
     },
     sdk::InventoryRead,
 };
+use compact::CompactChecks;
+pub use compact::COMPACT_HISTORY_PENDING;
 use std::{collections::BTreeSet, sync::Mutex};
 
 /// Indexed discovery chooses candidates; receipts and membership follow the configured chain reader.
 /// With `TrustedProvider`, chain facts are trusted service assertions rather than independent reads.
 pub trait SessionSource: Send + Sync {
     fn context(&self) -> ProtocolContext;
+    /// True only when a custom reader has deliberately disabled live access.
+    /// Transport errors and unverified chain responses must never set this.
+    fn is_offline(&self) -> bool {
+        false
+    }
     fn deployment_start(&self) -> u64;
     fn runtime_code_hash(&self) -> Option<B256> {
         None
@@ -30,6 +39,40 @@ pub trait SessionSource: Send + Sync {
     /// Optional live canonical headers for reorg fences; indexed history is insufficient.
     fn canonical_blocks(&self, _numbers: &[u64]) -> Option<Result<Vec<CanonicalBlock>>> {
         None
+    }
+    /// Authenticate only the prefix selected by the local chain and caller.
+    /// Adapters backed by ProtocolRpcClient should delegate to get_events_target.
+    fn compact_target(&self, through: u64) -> Result<Option<CanonicalBlock>> {
+        let head = self.indexed_head()?;
+        if head.number <= through {
+            Ok(Some(head))
+        } else {
+            self.block(through).map(Some)
+        }
+    }
+    /// A coverage endpoint alone never proves native finality. Custom readers
+    /// without a verified finality source must leave the checkpoint unset.
+    fn compact_heads(
+        &self,
+        through: u64,
+    ) -> Result<Option<(CanonicalBlock, Option<CanonicalBlock>)>> {
+        Ok(self.compact_target(through)?.map(|target| (target, None)))
+    }
+    fn compact_memberships(
+        &self,
+        inputs: &[MembershipInput],
+        block: &CanonicalBlock,
+    ) -> Result<Vec<Membership>> {
+        self.memberships(inputs, block)
+    }
+    /// Explicitly trusted sources can use compact discovery by default.
+    fn trusts_compact_events(&self) -> bool {
+        false
+    }
+    /// Independent readers can opt into compact discovery while retaining
+    /// canonical receipt checks for every wallet-relevant transaction.
+    fn compact_scanner(&self, _range: &rpc::EventRange) -> Result<rpc::EventScanner<'_>> {
+        Err("compact event discovery unavailable".into())
     }
     fn discover(&self, from: u64, to: u64) -> Result<Vec<B256>>;
     fn receipt(&self, hash: B256) -> Result<Option<CanonicalReceipt>>;
@@ -153,6 +196,29 @@ impl<T: RpcTransport, C: CanonicalHead + ChainReceipts + ChainTransactions> Sess
         self.chain
             .canonical_blocks(numbers)
             .map(|r| r.map_err(|e| e.to_string()))
+    }
+    fn compact_target(&self, through: u64) -> Result<Option<CanonicalBlock>> {
+        self.get_events_target(through).map_err(|e| e.to_string())
+    }
+    fn compact_heads(
+        &self,
+        through: u64,
+    ) -> Result<Option<(CanonicalBlock, Option<CanonicalBlock>)>> {
+        self.get_event_heads(through).map_err(|e| e.to_string())
+    }
+    fn compact_memberships(
+        &self,
+        inputs: &[MembershipInput],
+        block: &CanonicalBlock,
+    ) -> Result<Vec<Membership>> {
+        self.get_event_memberships(inputs, block)
+            .map_err(|e| e.to_string())
+    }
+    fn trusts_compact_events(&self) -> bool {
+        self.chain.trusts_compact_events(self.deployment())
+    }
+    fn compact_scanner(&self, range: &rpc::EventRange) -> Result<rpc::EventScanner<'_>> {
+        self.event_scanner(range).map_err(|e| e.to_string())
     }
     fn discover(&self, from: u64, to: u64) -> Result<Vec<B256>> {
         let (notes, credits) = self
@@ -387,6 +453,11 @@ pub struct PendingWalletRefresh {
     memberships: Vec<crate::public_history::CachedMembership>,
     read_snapshot: Option<Arc<ScanReadSnapshot>>,
     inventory_only: bool,
+    // Compact logs are transient indexed projections. Never use them as
+    // settlement receipts, archive entries or evidence of transaction inclusion.
+    compact: bool,
+    compact_indexed_head: Option<CanonicalBlock>,
+    compact_checkpoint: Option<CanonicalBlock>,
 }
 impl std::fmt::Debug for PendingWalletRefresh {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -396,8 +467,65 @@ impl std::fmt::Debug for PendingWalletRefresh {
             .finish_non_exhaustive()
     }
 }
+impl WalletState {
+    fn require_receipt_coverage(&self, reset: bool) -> Result<()> {
+        if self.compact_history && !reset {
+            return Err(
+                "receipt-backed discovery after compact history requires reset: true".into(),
+            );
+        }
+        Ok(())
+    }
+}
+
 impl WalletSession {
+    fn restore_archive(&self, state: &mut WalletState, include_discoveries: bool) -> Result<()> {
+        let scope = self.scope.key();
+        // Cold inputs may have been spent on the detached branch.
+        // Restore current-generation records only, never discoveries superseded
+        // by an earlier private reset. Always retain the operation journal.
+        if self.store.supports_history_paging() {
+            let mut after = None;
+            loop {
+                let page = self.store.history_page(&scope, after.as_deref(), 100)?;
+                for entry in page.entries {
+                    let valid = include_discoveries
+                        && entry.public_history_generation == state.public_history_generation;
+                    match entry.record {
+                        WalletRecord::Operation(op) => {
+                            state.operations.insert(op.id.clone(), op);
+                        }
+                        WalletRecord::Note(n) if valid => {
+                            state.notes.insert(n.commitment, n);
+                        }
+                        WalletRecord::Credit(c) if valid => {
+                            state.credits.insert(credit_key(c.commitment, c.role), c);
+                        }
+                        _ => {}
+                    }
+                }
+                after = page.next_cursor;
+                if after.is_none() {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+    // Validate the caller’s range only. A newest-first rebuild can legitimately
+    // commit a first page whose own lower bound is above deployment.
+    fn check_reset_range(&self, reset: bool, from: Option<u64>) -> Result<()> {
+        if reset && from.is_some_and(|n| n != self.source.deployment_start()) {
+            return Err("wallet reset must start at protocol deployment".into());
+        }
+        Ok(())
+    }
+
     pub fn refresh(&self, options: RefreshOptions) -> Result<PendingWalletRefresh> {
+        self.check_reset_range(options.reset, Some(options.from_block))?;
+        self.store
+            .read_summary(&self.scope.key())?
+            .require_receipt_coverage(options.reset)?;
         let head = self.source.indexed_head()?;
         self.refresh_at_head(options, &head, None)
     }
@@ -576,6 +704,9 @@ impl WalletSession {
             memberships: vec![],
             read_snapshot: None,
             inventory_only: false,
+            compact: false,
+            compact_indexed_head: None,
+            compact_checkpoint: None,
             anchor,
             receipts,
             candidates,
@@ -676,6 +807,79 @@ impl PendingWalletRefresh {
         };
         result
     }
+    // Move cold and active operations through the same branch check before
+    // writing the first replacement page. Until an offline reset can compare
+    // the old endpoint, keep the inputs locked and disable new handoffs.
+    fn reconcile_reset_journal(
+        &self,
+        next: &mut WalletState,
+        observation: &CanonicalBlock,
+    ) -> Result<()> {
+        let prior = self
+            .base
+            .observed_through
+            .iter()
+            .chain(self.base.compact_indexed_head.iter())
+            .chain(self.base.discovery_ranges.last().map(|r| &r.block))
+            .chain(self.base.discovery_through.iter())
+            .max_by_key(|block| block.number);
+        let mut headers = BTreeMap::new();
+        for record in next.operations.values_mut() {
+            let pending = record.pending_reset_check.take();
+            if pending.is_none() && !self.options.reset {
+                continue;
+            }
+            let (status, anchor) = if let Some(check) = pending {
+                check
+            } else if record.status.terminal() {
+                let Some(resolved) = &record.resolved_at else {
+                    continue;
+                };
+                (record.status, resolved.clone())
+            } else if record.externalized && !record.compact_reconciliation_only {
+                (
+                    record.status,
+                    prior.unwrap_or(record.snapshot.anchor()).clone(),
+                )
+            } else {
+                record.mark_reorged(false)?;
+                continue;
+            };
+            let matches = if self.offline || anchor.number > observation.number {
+                // The offline head and the page endpoint may differ. Only a
+                // matching height can contradict a prior observation here.
+                if [observation, &self.discovery_block]
+                    .iter()
+                    .any(|h| h.number == anchor.number && **h != anchor)
+                {
+                    false
+                } else {
+                    record.pending_reset_check = Some((status, anchor));
+                    if self.options.reset {
+                        record.mark_reorged(false)?;
+                    }
+                    continue;
+                }
+            } else if headers.get(&anchor.number) == Some(&anchor) {
+                true
+            } else if self.session.header_matches(&anchor, observation)? {
+                headers.insert(anchor.number, anchor.clone());
+                true
+            } else {
+                false
+            };
+            if !matches {
+                record.mark_reorged(true)?;
+            } else if status.terminal() {
+                record.status = status;
+                record.resolved_at = Some(anchor);
+            } else if self.options.reset {
+                record.mark_reorged(false)?;
+            }
+        }
+        Ok(())
+    }
+
     fn apply(&self, decryptor: &dyn crate::delivery::DeliveryDecryptor) -> Result<RefreshResult> {
         let session = &self.session;
         if let Some(token) = &self.cancellation {
@@ -684,6 +888,15 @@ impl PendingWalletRefresh {
         if session.snapshot()?.revision != self.base.revision {
             return Err("wallet changed; prepare refresh again".into());
         }
+        if self.offline {
+            self.check_offline_branch()?;
+        }
+        if !self.compact && self.completion.is_none() {
+            self.base.require_receipt_coverage(self.options.reset)?;
+        }
+        let mut checks = self
+            .compact
+            .then(|| CompactChecks::new(session, &self.receipts));
         let mut decoded = Vec::new();
         let mut unresolved = if self.options.reset {
             BTreeMap::new()
@@ -768,11 +981,14 @@ impl PendingWalletRefresh {
                     continue;
                 }
                 crate::delivery::DecryptionOutcome::AuthenticationFailed => {
-                    let receipt = self
-                        .receipts
-                        .iter()
-                        .find(|r| r.transaction_hash == leaf.transaction_hash)
-                        .ok_or("unresolved receipt unavailable")?;
+                    let receipt = if let Some(checks) = &mut checks {
+                        checks.receipt(leaf.transaction_hash)?
+                    } else {
+                        self.receipts
+                            .iter()
+                            .find(|r| r.transaction_hash == leaf.transaction_hash)
+                            .ok_or("unresolved receipt unavailable")?
+                    };
                     unresolved.insert(
                         key.clone(),
                         UnresolvedDelivery {
@@ -785,6 +1001,9 @@ impl PendingWalletRefresh {
                 crate::delivery::DecryptionOutcome::Plaintext(p) => p,
             };
             let fixed = AuthenticatedPlaintext(zeroize::Zeroizing::new(plain));
+            if let Some(checks) = &mut checks {
+                checks.relevant(leaf.transaction_hash)?;
+            }
             let value = match candidate {
                 Candidate::Note(note) => Decoded::Note(
                     session
@@ -817,7 +1036,7 @@ impl PendingWalletRefresh {
             session.invisi.chain.canonical(&self.anchor)?;
             let mut checked =
                 std::collections::BTreeMap::from([(self.anchor.number, &self.anchor)]);
-            for receipt in &self.receipts {
+            for receipt in self.receipts.iter().filter(|_| !self.compact) {
                 if self.public_generation.is_none() {
                     if session.source.receipt(receipt.transaction_hash)?.as_ref() != Some(receipt) {
                         return Err("canonical candidate receipt changed".into());
@@ -848,27 +1067,59 @@ impl PendingWalletRefresh {
         next.unresolved_delivery_count = Some(unresolved.len());
         next.unresolved_deliveries = unresolved;
         if self.options.reset {
+            session.restore_archive(&mut next, false)?;
+            next.uncovered_outcomes = Some(Vec::new());
             next.notes.clear();
             next.credits.clear();
             next.invalidated = false;
             next.observed_through = None;
             next.discovery_through = None;
             next.discovery_ranges.clear();
-            for record in next.operations.values_mut() {
-                if if self.offline {
-                    record.status != OperationStatus::Failed
-                } else {
-                    !session.terminal_is_canonical(record)
-                } {
-                    record.status = OperationStatus::Reorged;
-                    record.generation = record
-                        .generation
-                        .checked_add(1)
-                        .ok_or("operation generation exhausted")?;
-                    record.resolved_at = None;
+            next.compact_history = false;
+            next.compact_verified_height = None;
+            // Replace the progress boundary with the first committed page.
+            // Native finality and an authenticated target outlive the discovery mode.
+            next.recovery_boundary = None;
+            next.discovery_reset_revision = Some(
+                next.revision
+                    .checked_add(1)
+                    .ok_or("wallet revision exhausted")?,
+            );
+            next.credit_replay_from = None;
+            next.credit_replay_target = None;
+            next.credit_replay_through = None;
+        }
+        let observation = if self.offline {
+            self.anchor.clone()
+        } else if let Some(reads) = &self.read_snapshot {
+            reads.block.clone()
+        } else {
+            session.invisi.chain.snapshot()?
+        };
+        if !self.compact && !self.offline && !self.options.reset {
+            session.reconcile_outcomes(&mut next, &observation)?;
+        }
+        if !self.compact && !self.offline {
+            if let Some(goal) = &next.compact_indexed_head {
+                if goal.number <= observation.number
+                    && !session.header_matches(goal, &observation)?
+                {
+                    next.compact_indexed_head = None;
                 }
             }
         }
+        // Keep event origin and committed coverage at the page endpoint. For old
+        // events that root may no longer be listed. Verify paths at the same
+        // live observation as consumption, even when scanning a bounded gap.
+        let membership_anchor = if self.compact {
+            &self
+                .read_snapshot
+                .as_ref()
+                .ok_or("missing compact observation")?
+                .block
+        } else {
+            &self.anchor
+        };
         let mut fresh_roots = BTreeSet::new();
         let mut note_count = 0;
         let mut credit_count = 0;
@@ -886,7 +1137,7 @@ impl PendingWalletRefresh {
                     let (root, path) = membership_for(
                         session,
                         &output.leaf,
-                        &self.anchor,
+                        membership_anchor,
                         if self.offline {
                             Some(&self.memberships)
                         } else {
@@ -895,8 +1146,10 @@ impl PendingWalletRefresh {
                     )?;
                     fresh_roots.insert((output.leaf.tree_id, sdk::field_word(root)));
                     let nullifier = sdk::field_word(note.nullifier().map_err(|e| e.to_string())?);
-                    let reserved_by =
-                        reservation_for(&next, &format!("note:{}", output.leaf.commitment));
+                    let reserved_by = next
+                        .notes
+                        .get(&output.leaf.commitment)
+                        .and_then(|n| n.reserved_by.clone());
                     if let Some(previous) = next.notes.get(&output.leaf.commitment) {
                         if previous.input.note != note
                             || previous.input.tree_id != output.leaf.tree_id
@@ -944,7 +1197,7 @@ impl PendingWalletRefresh {
                         &output.leaf,
                         delivery,
                         role,
-                        &self.anchor,
+                        membership_anchor,
                         if self.offline {
                             Some(&self.memberships)
                         } else {
@@ -993,6 +1246,9 @@ impl PendingWalletRefresh {
                             if next.credits.contains_key(&key) {
                                 continue;
                             }
+                            if let Some(checks) = &mut checks {
+                                checks.relevant(receipt.transaction_hash)?;
+                            }
                             let recovered = crate::credit::recover_credit_state(
                                 session.scope.context,
                                 &previous.delivery.note,
@@ -1029,7 +1285,7 @@ impl PendingWalletRefresh {
                                         .spender_receiving_keys,
                                 },
                                 previous.role,
-                                &self.anchor,
+                                membership_anchor,
                                 if self.offline {
                                     Some(&self.memberships)
                                 } else {
@@ -1052,13 +1308,7 @@ impl PendingWalletRefresh {
                 }
             }
         }
-        let observation = if self.offline {
-            self.anchor.clone()
-        } else if let Some(reads) = &self.read_snapshot {
-            reads.block.clone()
-        } else {
-            session.invisi.chain.snapshot()?
-        };
+        self.reconcile_reset_journal(&mut next, &observation)?;
         if !self.offline {
             if next
                 .notes
@@ -1109,6 +1359,7 @@ impl PendingWalletRefresh {
         let mut completion_receipts = self
             .receipts
             .iter()
+            .filter(|_| !self.compact)
             .map(|r| (r.transaction_hash, r.clone()))
             .collect::<BTreeMap<_, _>>();
         if !self.offline {
@@ -1174,6 +1425,7 @@ impl PendingWalletRefresh {
                 {
                     return Err("reconciliation transaction differs from exported call".into());
                 }
+                record.pending_reset_check = None;
                 record.status = if *success {
                     OperationStatus::Confirmed
                 } else {
@@ -1190,7 +1442,6 @@ impl PendingWalletRefresh {
                     .generation
                     .checked_add(1)
                     .ok_or("operation generation exhausted")?;
-                release_inputs(&mut next, id);
             }
         }
         next.observed_through = if self.offline {
@@ -1198,7 +1449,19 @@ impl PendingWalletRefresh {
         } else {
             Some(observation.clone())
         };
+        // Keep the evidence source with the encrypted account, including when
+        // a different session or store instance resumes the same deployment.
+        if self.compact && (self.completion.is_none() || self.replay_advance.is_some()) {
+            next.compact_history = true;
+        }
         if self.completion.is_none() {
+            if self.compact {
+                next.compact_verified_height = Some(
+                    next.compact_verified_height
+                        .unwrap_or(0)
+                        .max(self.discovery_block.number),
+                );
+            }
             if next.discovery_ranges.is_empty() {
                 if let Some(previous) = &next.discovery_through {
                     next.discovery_ranges
@@ -1220,10 +1483,8 @@ impl PendingWalletRefresh {
                 .iter()
                 .find(|r| r.from_block == session.source.deployment_start())
                 .map(|r| r.block.clone());
-            next.recovery_boundary = Some(
-                next.recovery_boundary
-                    .map_or(self.options.from_block, |v| v),
-            );
+            next.recovery_boundary
+                .get_or_insert(self.options.from_block);
         }
         if self.queue_credit_replay {
             if let Some(from) = fresh_credit_from {
@@ -1253,7 +1514,7 @@ impl PendingWalletRefresh {
             session.retain_preparation(
                 &mut next,
                 &observation,
-                if observation == self.anchor {
+                if &observation == membership_anchor {
                     &fresh_roots
                 } else {
                     &no_fresh_roots
@@ -1263,7 +1524,9 @@ impl PendingWalletRefresh {
         if !self.offline {
             session.invisi.chain.canonical(&observation)?;
             session.invisi.chain.canonical(&self.anchor)?;
-            if !self.options.reset {
+            if !self.compact {
+                session.check_receipt_branch(&self.base, &observation, self.options.reset)?;
+            } else if !self.options.reset {
                 if let Some(previous) = &self.base.observed_through {
                     // An imported/reconciled observation may lie beyond public
                     // coverage. Recheck it after the read window, even when staging
@@ -1286,6 +1549,34 @@ impl PendingWalletRefresh {
         }
         if let Some(token) = &self.cancellation {
             token.check()?;
+        }
+        if self.compact {
+            next.compact_indexed_head = self.compact_indexed_head.clone();
+            if let Some(checkpoint) = &self.compact_checkpoint {
+                session.invisi.chain.canonical(checkpoint)?;
+                next.compact_checkpoint = Some(checkpoint.clone());
+            }
+            if session.source.block(self.discovery_block.number)? != self.discovery_block {
+                return Err("compact endpoint changed before commit".into());
+            }
+            session.invisi.chain.canonical(&self.discovery_block)?;
+            if let (Some(history), Some(generation)) =
+                (&session.public_history, self.public_generation)
+            {
+                if self.completion.is_none() {
+                    history.store.record_compact_coverage(
+                        &history.scope,
+                        crate::public_history::CoverageRange {
+                            from_block: self.options.from_block,
+                            block: self.discovery_block.clone(),
+                        },
+                        generation,
+                    )?;
+                }
+            }
+            if let Some(token) = &self.cancellation {
+                token.check()?;
+            }
         }
         let expected = next.revision;
         session.commit(next)?;
@@ -1318,25 +1609,6 @@ fn schedule_credit_replay(state: &mut WalletState, from: u64, target: u64) -> Re
     Ok(())
 }
 
-fn reservation_for(state: &WalletState, input: &str) -> Option<String> {
-    state
-        .operations
-        .values()
-        .find(|op| !op.status.terminal() && op.inputs.iter().any(|value| value == input))
-        .map(|op| op.id.clone())
-}
-pub(crate) fn release_inputs(state: &mut WalletState, id: &str) {
-    for note in state.notes.values_mut() {
-        if note.reserved_by.as_deref() == Some(id) {
-            note.reserved_by = None;
-        }
-    }
-    for credit in state.credits.values_mut() {
-        if credit.reserved_by.as_deref() == Some(id) {
-            credit.reserved_by = None;
-        }
-    }
-}
 fn insert_credit(
     session: &WalletSession,
     state: &mut WalletState,
@@ -1380,7 +1652,7 @@ fn insert_credit(
         .get(&key)
         .map(|c| (c.consumed, c.status, c.revoked));
     let nullifier = sdk::field_word(delivery.note.nullifier().map_err(|e| e.to_string())?);
-    let reserved_by = reservation_for(state, &format!("credit:{}", leaf.commitment));
+    let reserved_by = state.credits.get(&key).and_then(|c| c.reserved_by.clone());
     state.credits.insert(
         key,
         StoredCredit {
@@ -1503,10 +1775,28 @@ impl WalletSession {
         decryptor: &dyn crate::delivery::DeliveryDecryptor,
         options: ScanOptions,
         cancel: &crate::public_history::CancellationToken,
+        progress: impl FnMut(&RefreshResult) -> Result<()>,
+    ) -> Result<RefreshResult> {
+        if !options.offline && self.source.trusts_compact_events() {
+            return self.scan_compact_with_progress(decryptor, options, cancel, progress);
+        }
+        self.scan_with_receipts(decryptor, options, cancel, progress)
+    }
+    /// Explicit receipt-backed discovery and offline page preparation. Set
+    /// `reset` to audit a range already discovered through compact history.
+    pub fn scan_with_receipts(
+        &self,
+        decryptor: &dyn crate::delivery::DeliveryDecryptor,
+        options: ScanOptions,
+        cancel: &crate::public_history::CancellationToken,
         mut progress: impl FnMut(&RefreshResult) -> Result<()>,
     ) -> Result<RefreshResult> {
         cancel.check()?;
+        self.check_reset_range(options.reset, options.from_block)?;
         self.fence_public_history()?;
+        self.store
+            .read_summary(&self.scope.key())?
+            .require_receipt_coverage(options.reset)?;
         let validation = match (&self.public_history, options.offline) {
             (Some(history), false) => match history.validate_scan_coverage() {
                 Ok(validation) => validation,
@@ -1521,10 +1811,13 @@ impl WalletSession {
             return Err("scan page size must be 1..256".into());
         }
         let indexed = if options.offline {
-            self.public_history
+            let history = self
+                .public_history
                 .as_ref()
-                .ok_or("offline scan requires public history")?
-                .snapshot()?
+                .ok_or("offline scan requires public history")?;
+            history
+                .store
+                .receipt_snapshot(&history.scope)?
                 .indexed_head
                 .ok_or("offline public head unavailable")?
         } else {
@@ -1546,6 +1839,7 @@ impl WalletSession {
             return Err("scan outside indexed history".into());
         }
         if !options.offline {
+            self.check_receipt_branch(&self.snapshot()?, &known, options.reset)?;
             if let Some(history) = &self.public_history {
                 history
                     .store
@@ -1574,6 +1868,7 @@ impl WalletSession {
             through: None,
             indexed_head: Some(indexed.clone()),
             known_head: Some(indexed.clone()),
+            finalized_head: None,
             reorg_from: None,
         };
         let history = if let Some(h) = &self.public_history {
@@ -1590,7 +1885,6 @@ impl WalletSession {
             options.page_size,
             options.reset,
         );
-        let boundary = initial.as_ref().map_or(lower, |r| r.from_block);
         let mut reset = options.reset;
         let mut first = true;
         let mut notes = 0;
@@ -1599,6 +1893,7 @@ impl WalletSession {
         loop {
             cancel.check()?;
             let state = self.snapshot()?;
+            state.require_receipt_coverage(reset)?;
             if state.invalidated && !reset {
                 return Err("wallet requires canonical resync".into());
             }
@@ -1647,7 +1942,6 @@ impl WalletSession {
             pending.read_snapshot = read_snapshot.clone();
             pending.queue_credit_replay =
                 range.direction == "backward" || state.discovery_through.is_none();
-            pending.base.recovery_boundary = Some(state.recovery_boundary.unwrap_or(boundary));
             pending.anchor = target_anchor.clone();
             cancel.check()?;
             let result = pending.decrypt(decryptor)?;
@@ -1662,6 +1956,7 @@ impl WalletSession {
         }
         if first {
             let state = self.snapshot()?;
+            state.require_receipt_coverage(false)?;
             let anchor = target_anchor.clone();
             let mut pending = self.stage_refresh(
                 state,

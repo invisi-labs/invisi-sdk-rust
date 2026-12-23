@@ -80,13 +80,19 @@ impl Operation {
     }
     /// Exported calldata remains pending until this live gate succeeds at send time.
     pub fn validate_submission(&self, caller: Address) -> Result<()> {
-        self.current()?;
+        let state = self.current()?;
+        state.check_export(&self.id)?;
+        self.session.verify_uncovered_outcomes(&state)?;
         match &self.prepared {
             ManagedPrepared::Funds(v) => v.validate_submission(&*self.session.invisi.chain, caller),
             ManagedPrepared::Credit(v) => {
                 v.validate_submission(&*self.session.invisi.chain, caller)
             }
+        }?;
+        if self.current()?.revision != state.revision {
+            return Err("wallet changed during submission validation".into());
         }
+        Ok(())
     }
     pub fn submission_validation_pending(&self) -> bool {
         true
@@ -276,6 +282,65 @@ impl Operation {
         }
         Ok(status)
     }
+    // A discovery reset cannot certify the branch of a lost handoff. An
+    // explicitly offline standalone reader may recover only its original
+    // frozen packet, without any shared-history or deferred branch checks.
+    fn check_retry_branch(&self, state: &WalletState, record: &OperationRecord) -> Result<()> {
+        // A standalone Shield with no private inputs or prior observations
+        // has no wallet branch to reconcile. Keep exact recovery independent
+        // of the retired initialization receipt in this case.
+        let independent_shield = record.kind == "shield"
+            && record.inputs.is_empty()
+            && state.observed_through.is_none()
+            && state.discovery_through.is_none()
+            && state.discovery_ranges.is_empty();
+        if (independent_shield || self.session.source.is_offline())
+            && self.session.public_history.is_none()
+            && state.public_history_generation.is_none()
+            && !state.compact_history
+            && state.compact_indexed_head.is_none()
+            && state.compact_checkpoint.is_none()
+            && state.uncovered_outcomes.as_ref().is_none_or(Vec::is_empty)
+        {
+            return Ok(());
+        }
+        self.session.verify_uncovered_outcomes(state)?;
+        let chain = &self.session.invisi.chain;
+        let anchors = state.submission_anchors(record.snapshot.anchor())?;
+        for anchor in anchors.values() {
+            if let Err(error) = chain.canonical(anchor) {
+                // A failed read blocks this attempt. Only a verified fork
+                // permanently disables transport for the frozen request.
+                if let Ok(known) = chain.canonical_snapshot() {
+                    if matches!(self.session.header_matches(anchor, &known), Ok(false)) {
+                        self.restrict_handoff(state.revision)?;
+                    }
+                }
+                return Err(error);
+            }
+        }
+        if self.session.public_branch_conflicts(&anchors)? {
+            self.restrict_handoff(state.revision)?;
+            return Err(
+                "public history conflicts with frozen payment; reconcile the original submission"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn restrict_handoff(&self, revision: u64) -> Result<()> {
+        let mut next = self.current()?;
+        if next.revision != revision {
+            return Err("wallet changed during handoff verification".into());
+        }
+        next.operations
+            .get_mut(&self.id)
+            .ok_or("operation not found")?
+            .mark_reorged(true)?;
+        self.session.commit(next)
+    }
+
     pub(crate) fn submit_for_broadcaster(
         &mut self,
         relay: &dyn sdk::PreparedBroadcaster,
@@ -342,6 +407,12 @@ impl Operation {
         {
             return Err("saved broadcaster configuration mismatch".into());
         }
+        if record.transaction_hash.is_some() && record.broadcaster_submission_id.is_none() {
+            return Err("tracked transaction requires reconciliation; retain reservation".into());
+        }
+        if record.compact_reconciliation_only && record.broadcaster_submission_id.is_none() {
+            return Err("broadcaster submission ID unknown; reconcile the original payment and retain reservations".into());
+        }
         if let Some(original) = &record.broadcaster_id {
             if original != id {
                 return Err("broadcaster retry ID differs from frozen submission".into());
@@ -396,6 +467,16 @@ impl Operation {
                 saved.provenance_mode(),
             )
             .map_err(|e| e.to_string())?;
+            // Validation and quote checks above may overlap a rewind by a
+            // different wallet sharing the public store. Fence the retry at
+            // transport as well as at entry, just like a first submission.
+            state.check_export(id)?;
+            self.check_retry_branch(&state, record)?;
+            let live = self.current()?;
+            live.check_export(id)?;
+            if live.revision != state.revision {
+                return Err("wallet changed before broadcaster retry".into());
+            }
             let status = relay.submit_member(
                 &call.data,
                 &verified,
@@ -424,6 +505,7 @@ impl Operation {
             }
             return Ok(status);
         }
+        state.check_export(id)?;
         let call = match &self.prepared {
             ManagedPrepared::Funds(_) => crate::protocol::TransactionCall {
                 to: sdk::word_address(self.session.scope.context.protocol_address)?,
@@ -508,8 +590,16 @@ impl Operation {
             {
                 return Err("wallet authority changed before first submission".into());
             }
+            self.session.verify_uncovered_outcomes(&live)?;
             check_network()?;
             network.check(chain)?;
+            self.session.fence_public_history()?;
+            if self
+                .session
+                .public_branch_conflicts(&live.submission_anchors(record.snapshot.anchor())?)?
+            {
+                return Err("public history conflicts with wallet before first submission".into());
+            }
             if writes.idle_epoch()? != before_read {
                 return Err("wallet changed during final submission network check".into());
             }
@@ -778,6 +868,8 @@ impl Operation {
     /// Exporting final calldata is irreversible from the journal's perspective until chain reconciliation.
     pub fn calldata(&mut self, caller: Address) -> Result<crate::protocol::TransactionCall> {
         let mut state = self.current()?;
+        state.check_export(&self.id)?;
+        self.session.verify_uncovered_outcomes(&state)?;
         let call = match &self.prepared {
             ManagedPrepared::Funds(v) => v.calldata(&*self.preparation_chain()?, caller)?,
             ManagedPrepared::Credit(v) => v.calldata(&*self.preparation_chain()?, caller)?,
@@ -844,7 +936,7 @@ impl Operation {
         self.session.commit(state)
     }
     fn export_aggregate_member(&self) -> Result<crate::prover::AggregateMember> {
-        self.current()?;
+        self.current()?.check_export(&self.id)?;
         match &self.prepared {
             ManagedPrepared::Funds(v) => v.export_aggregate_member(),
             _ => Err("only recursive funds transfers can be aggregated".into()),
@@ -987,6 +1079,8 @@ impl WalletSession {
                 externalized: false,
                 broadcaster_id: None,
                 broadcaster_submission_id: None,
+                compact_reconciliation_only: false,
+                pending_reset_check: None,
                 broadcaster_cancelled: false,
                 broadcaster_cancellation_status: None,
                 resolved_at: None,
@@ -1345,7 +1439,13 @@ impl WalletSession {
                 "exported operation requires canonical reconciliation before release".into(),
             );
         }
-        if record.status.terminal() || record.status == OperationStatus::Reorged {
+        // A definite pre-transport refusal may leave frozen calldata in the
+        // journal. Only an actual handoff or pending branch check needs a lock.
+        if record.status.terminal()
+            || record.broadcaster_id.is_some()
+            || record.broadcaster_submission_id.is_some()
+            || record.pending_reset_check.is_some()
+        {
             return Err(
                 "operation requires canonical reconciliation or is already terminal".into(),
             );
@@ -1355,7 +1455,6 @@ impl WalletSession {
             .generation
             .checked_add(1)
             .ok_or("operation generation exhausted")?;
-        super::sync::release_inputs(&mut state, id);
         self.commit(state)
     }
     pub fn reconcile(&self, id: &str) -> Result<Reconciliation> {
@@ -1454,9 +1553,11 @@ impl WalletSession {
         if state.invalidated {
             return Err("wallet requires canonical resync".into());
         }
+        self.verify_uncovered_outcomes(&state)?;
         let stored = StoredCall::from(call.clone());
         let mut generations = Vec::new();
         for (operation, member) in operations.iter().zip(aggregate.members()) {
+            state.check_export(&operation.id)?;
             let record = state
                 .operations
                 .get_mut(&operation.id)
@@ -1639,6 +1740,9 @@ impl WalletSession {
             }
             return Err("operation is already terminal".into());
         }
+        if record.pending_reset_check.is_some() {
+            return Err("online branch verification required before release".into());
+        }
         if no_send
             && (record.snapshot.broadcaster_pre_send_refusal().is_none()
                 || record.status == OperationStatus::Reorged
@@ -1711,7 +1815,6 @@ impl WalletSession {
             .generation
             .checked_add(1)
             .ok_or("operation generation exhausted")?;
-        super::sync::release_inputs(&mut state, id);
         self.commit(state)
     }
 }
@@ -1731,6 +1834,9 @@ fn credit_input(value: &StoredCredit, debit: U256) -> CreditInput {
     }
 }
 fn reserve(state: &mut WalletState, input: &str, id: &str) -> Result<()> {
+    if state.compact_history && state.observed_through.is_none() {
+        return Err("compact inventory requires a canonical refresh".into());
+    }
     if let Some(hash) = input.strip_prefix("note:") {
         let hash: B256 = hash.parse().map_err(|_| "invalid Note input reference")?;
         let note = state
@@ -1914,7 +2020,16 @@ impl super::SessionTransactionTarget for Operation {
             );
         }
         self.validate_submission(caller)?;
-        self.calldata(caller)
+        let call = self.calldata(caller)?;
+        let live = self.current()?;
+        live.check_export(&self.id)?;
+        if state.revision.checked_add(1) != Some(live.revision)
+            || session
+                .public_branch_conflicts(&live.submission_anchors(record.snapshot.anchor())?)?
+        {
+            return Err("wallet changed before transaction handoff".into());
+        }
+        Ok(call)
     }
     fn record_sent(&mut self, hash: B256) -> Result<()> {
         self.track_transaction(hash)

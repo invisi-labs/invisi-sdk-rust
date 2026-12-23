@@ -121,6 +121,14 @@ pub struct PublicHistorySnapshot {
     pub through: Option<CanonicalBlock>,
     pub indexed_head: Option<CanonicalBlock>,
     pub known_head: Option<CanonicalBlock>,
+    /// Authenticated native checkpoint, distinct from the reversible index.
+    /// Ignore the legacy finalized_head key: it held an automatic page endpoint.
+    #[serde(
+        rename = "compact_finalized_checkpoint",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub finalized_head: Option<CanonicalBlock>,
     pub reorg_from: Option<u64>,
 }
 #[derive(Clone, Copy, Debug)]
@@ -138,6 +146,40 @@ impl Default for Retention {
         }
     }
 }
+// Keep receipt-backed coverage in its original field so a retained compact
+// interval cannot suppress an explicit audit or an offline cache download.
+#[derive(Serialize, Deserialize)]
+struct StoredHistory {
+    #[serde(flatten)]
+    receipts: PublicHistorySnapshot,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    compact_coverage: Vec<CoverageRange>,
+    // A compact query can be capped below (or advance beyond) cached receipt data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compact_head: Option<CanonicalBlock>,
+    // Keep the rollback boundary separate from any newer finalized observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compact_rewind: Option<(u64, Option<CanonicalBlock>)>,
+}
+
+impl StoredHistory {
+    fn combined(mut self, scope: &PublicHistoryScope) -> Result<PublicHistorySnapshot> {
+        if let Some(head) = self.compact_head {
+            self.receipts.indexed_head = Some(head);
+        }
+        for range in self.compact_coverage {
+            self.receipts.coverage = merge_coverage(&self.receipts.coverage, range)?;
+        }
+        self.receipts.through = self
+            .receipts
+            .coverage
+            .iter()
+            .find(|r| r.from_block == scope.deployment_block)
+            .map(|r| r.block.clone());
+        Ok(self.receipts)
+    }
+}
+
 pub struct PublicHistoryStore {
     records: Arc<dyn AtomicRecords>,
     pub retention: Retention,
@@ -166,26 +208,47 @@ impl PublicHistoryStore {
         self.records.persistent()
     }
     pub fn snapshot(&self, scope: &PublicHistoryScope) -> Result<PublicHistorySnapshot> {
+        self.stored(scope)?.combined(scope)
+    }
+    pub(crate) fn receipt_snapshot(
+        &self,
+        scope: &PublicHistoryScope,
+    ) -> Result<PublicHistorySnapshot> {
+        let mut snapshot = self.stored(scope)?.receipts;
+        snapshot.finalized_head = None;
+        Ok(snapshot)
+    }
+    fn stored(&self, scope: &PublicHistoryScope) -> Result<StoredHistory> {
         let key = scope.key()?;
         let Some(record) = self.records.read(&key)? else {
-            return Ok(PublicHistorySnapshot {
-                revision: 0,
-                generation: 1,
-                scope_key: key,
-                coverage: vec![],
-                pages: vec![],
-                through: None,
-                indexed_head: None,
-                known_head: None,
-                reorg_from: None,
+            return Ok(StoredHistory {
+                compact_coverage: vec![],
+                compact_head: None,
+                compact_rewind: None,
+                receipts: PublicHistorySnapshot {
+                    revision: 0,
+                    generation: 1,
+                    scope_key: key,
+                    coverage: vec![],
+                    pages: vec![],
+                    through: None,
+                    indexed_head: None,
+                    known_head: None,
+                    finalized_head: None,
+                    reorg_from: None,
+                },
             });
         };
-        let state: PublicHistorySnapshot =
+        let stored: StoredHistory =
             serde_json::from_slice(&record.data).map_err(|_| "invalid public metadata")?;
+        let state = &stored.receipts;
         if state.scope_key != key || state.revision != record.revision || state.generation == 0 {
             return Err("public metadata binding mismatch".into());
         }
-        if state.pages.len() > 4096 || state.coverage.len() > 4096 {
+        if state.pages.len() > 4096
+            || state.coverage.len() > 4096
+            || stored.compact_coverage.len() > 4096
+        {
             return Err("public metadata exceeds bound".into());
         }
         let mut previous = None;
@@ -208,51 +271,56 @@ impl PublicHistoryStore {
         if state.pages.len() > self.retention.max_pages || bytes > self.retention.max_bytes {
             return Err("public cache exceeds configured retention".into());
         }
-        let mut merged = vec![];
-        for r in &state.coverage {
-            if r.from_block < scope.deployment_block {
-                return Err("invalid public coverage scope".into());
+        for ranges in [&state.coverage, &stored.compact_coverage] {
+            let mut previous: Option<u64> = None;
+            for r in ranges {
+                if r.from_block < scope.deployment_block
+                    || r.from_block > r.block.number
+                    || r.block.hash == B256::ZERO
+                    || previous.is_some_and(|end| end.saturating_add(1) >= r.from_block)
+                {
+                    return Err("invalid public coverage scope".into());
+                }
+                previous = Some(r.block.number);
             }
-            merged = merge_coverage(&merged, r.clone())?;
         }
-        if merged != state.coverage
-            || state.through
-                != state
-                    .coverage
-                    .iter()
-                    .find(|r| r.from_block == scope.deployment_block)
-                    .map(|r| r.block.clone())
+        if state.finalized_head.as_ref().is_some_and(|head| {
+            head.number < scope.deployment_block
+                || head.hash == B256::ZERO
+                || stored
+                    .compact_coverage
+                    .last()
+                    .is_some_and(|r| r.block.number == head.number && &r.block != head)
+        }) {
+            return Err("invalid compact finalized head".into());
+        }
+        if state.through
+            != state
+                .coverage
+                .iter()
+                .find(|r| r.from_block == scope.deployment_block)
+                .map(|r| r.block.clone())
         {
             return Err("invalid public coverage metadata".into());
         }
-        Ok(state)
-    }
-    fn update(
-        &self,
-        scope: &PublicHistoryScope,
-        mut action: impl FnMut(&mut PublicHistorySnapshot) -> Result<()>,
-    ) -> Result<PublicHistorySnapshot> {
-        self.update_batch(scope, |state| {
-            action(state)?;
-            Ok(vec![])
-        })
+        Ok(stored)
     }
     fn update_batch(
         &self,
         scope: &PublicHistoryScope,
-        mut action: impl FnMut(
-            &mut PublicHistorySnapshot,
-        ) -> Result<Vec<(String, Option<EncryptedRecord>)>>,
+        mut action: impl FnMut(&mut StoredHistory) -> Result<Vec<(String, Option<EncryptedRecord>)>>,
     ) -> Result<PublicHistorySnapshot> {
         for _ in 0..32 {
-            let mut state = self.snapshot(scope)?;
-            let previous = state.revision;
-            let writes = action(&mut state)?;
+            let mut stored = self.stored(scope)?;
+            let previous = stored.receipts.revision;
+            let writes = action(&mut stored)?;
+            let state = &mut stored.receipts;
             state.revision = previous.checked_add(1).ok_or("public revision overflow")?;
             let next = EncryptedRecord {
                 revision: state.revision,
-                data: serde_json::to_vec(&state).map_err(|e| e.to_string())?,
+                data: serde_json::to_vec(&stored).map_err(|e| e.to_string())?,
             };
+            let state = stored.combined(scope)?;
             if self
                 .records
                 .compare_and_swap_batch(&state.scope_key, previous, &next, &writes)?
@@ -299,11 +367,65 @@ impl PublicHistoryStore {
         indexed: CanonicalBlock,
         known: CanonicalBlock,
     ) -> Result<PublicHistorySnapshot> {
-        self.update(scope, |s| {
-            s.indexed_head = Some(indexed.clone());
-            s.known_head = Some(known.clone());
-            Ok(())
+        self.update_batch(scope, |stored| {
+            stored.receipts.indexed_head = Some(indexed.clone());
+            stored.receipts.known_head = Some(known.clone());
+            Ok(vec![])
         })
+    }
+    pub(crate) fn note_compact_head(
+        &self,
+        scope: &PublicHistoryScope,
+        indexed: &CanonicalBlock,
+        known: &CanonicalBlock,
+        revision: u64,
+        checkpoint: Option<&CanonicalBlock>,
+    ) -> Result<()> {
+        self.update_batch(scope, |stored| {
+            let receipts = &mut stored.receipts;
+            if receipts.revision != revision {
+                return Err("public history changed during compact planning".into());
+            }
+            stored.compact_head = Some(indexed.clone());
+            receipts.known_head = Some(known.clone());
+            receipts.finalized_head = checkpoint.cloned();
+            Ok(vec![])
+        })?;
+        Ok(())
+    }
+
+    pub(crate) fn compact_rewind(
+        &self,
+        scope: &PublicHistoryScope,
+        generation: u64,
+    ) -> Result<Option<Option<CanonicalBlock>>> {
+        let stored = self.stored(scope)?;
+        if stored.receipts.generation != generation {
+            return Err("public generation changed during compact recovery".into());
+        }
+        Ok(stored
+            .compact_rewind
+            .filter(|(g, _)| *g == generation)
+            .map(|(_, a)| a))
+    }
+
+    // A compact interval carries no full headers, audited receipts or offline
+    // memberships. Share only its endpoint and coverage with the generation fence.
+    pub(crate) fn record_compact_coverage(
+        &self,
+        scope: &PublicHistoryScope,
+        range: CoverageRange,
+        generation: u64,
+    ) -> Result<()> {
+        self.update_batch(scope, |stored| {
+            if generation != stored.receipts.generation || range.from_block < scope.deployment_block
+            {
+                return Err("compact public history generation or scope changed".into());
+            }
+            stored.compact_coverage = merge_coverage(&stored.compact_coverage, range.clone())?;
+            Ok(vec![])
+        })?;
+        Ok(())
     }
     pub fn append(
         &self,
@@ -345,7 +467,8 @@ impl PublicHistoryStore {
             page.block.hash
         );
         let digest = Sha256::digest(&data).to_vec();
-        self.update_batch(scope, |state| {
+        self.update_batch(scope, |stored| {
+            let state = &mut stored.receipts;
             let mut removed = vec![];
             if state.generation != generation {
                 return Err("public generation changed".into());
@@ -424,7 +547,19 @@ impl PublicHistoryStore {
         scope: &PublicHistoryScope,
         ancestor: Option<CanonicalBlock>,
     ) -> Result<PublicHistorySnapshot> {
-        self.update_batch(scope, |s| {
+        self.rewind_if_unchanged(scope, ancestor, None)
+    }
+    pub(crate) fn rewind_if_unchanged(
+        &self,
+        scope: &PublicHistoryScope,
+        ancestor: Option<CanonicalBlock>,
+        compact_revision: Option<u64>,
+    ) -> Result<PublicHistorySnapshot> {
+        self.update_batch(scope, |stored| {
+            let s = &mut stored.receipts;
+            if compact_revision.is_some_and(|r| r != s.revision) {
+                return Err("public history changed before compact rollback".into());
+            }
             let mut removed = vec![];
             s.generation = s
                 .generation
@@ -434,6 +569,12 @@ impl PublicHistoryStore {
                 .as_ref()
                 .map_or(scope.deployment_block, |a| a.number.saturating_add(1));
             s.reorg_from = Some(s.reorg_from.map_or(from, |old| old.min(from)));
+            stored.compact_rewind = compact_revision.map(|_| (s.generation, ancestor.clone()));
+            stored.compact_head = None;
+            s.finalized_head = compact_revision.and(ancestor.clone());
+            if s.indexed_head.as_ref().is_some_and(|h| h.number >= from) {
+                s.indexed_head = ancestor.clone();
+            }
             s.pages.retain(|p| {
                 if p.block.number >= from {
                     removed.push(p.clone());
@@ -442,22 +583,23 @@ impl PublicHistoryStore {
                     true
                 }
             });
-            s.coverage = s
-                .coverage
-                .iter()
-                .filter_map(|r| {
-                    if r.from_block >= from {
-                        None
-                    } else if r.block.number >= from {
-                        ancestor.as_ref().map(|a| CoverageRange {
-                            from_block: r.from_block,
-                            block: a.clone(),
-                        })
-                    } else {
-                        Some(r.clone())
-                    }
-                })
-                .collect();
+            for ranges in [&mut s.coverage, &mut stored.compact_coverage] {
+                *ranges = ranges
+                    .iter()
+                    .filter_map(|r| {
+                        if r.from_block >= from {
+                            None
+                        } else if r.block.number >= from {
+                            ancestor.as_ref().map(|a| CoverageRange {
+                                from_block: r.from_block,
+                                block: a.clone(),
+                            })
+                        } else {
+                            Some(r.clone())
+                        }
+                    })
+                    .collect();
+            }
             s.through = s
                 .coverage
                 .iter()
@@ -541,20 +683,34 @@ impl PublicHistory {
         })
     }
 
+    // Validate both sets of endpoints at the same revision. Combining ranges
+    // for display can hide an older endpoint inside a longer receipt interval.
+    pub(crate) fn validation_snapshot(&self) -> Result<PublicHistorySnapshot> {
+        let stored = self.store.stored(&self.scope)?;
+        let mut state = stored.receipts;
+        if let Some(head) = stored.compact_head {
+            state.indexed_head = Some(head);
+        }
+        state.coverage.extend(stored.compact_coverage);
+        state.coverage.sort_by_key(|r| r.block.number);
+        state.coverage.dedup_by(|a, b| a.block == b.block);
+        Ok(state)
+    }
+
     pub fn validate_canonical(&self) -> Result<()> {
-        let state = self.snapshot()?;
-        self.validate_coverage(&state.coverage)
+        let state = self.validation_snapshot()?;
+        self.validate_coverage(&state)
     }
 
     pub(crate) fn validate_scan_coverage(&self) -> Result<Option<ValidatedCoverage<'_>>> {
-        let state = self.snapshot()?;
+        let state = self.validation_snapshot()?;
         let coverage_batches = state.coverage.len().div_ceil(LIVE_COVERAGE_BATCH_SIZE);
         if coverage_batches <= 3 {
-            self.validate_coverage(&state.coverage)?;
+            self.validate_coverage(&state)?;
             return Ok(None);
         }
         let anchor = self.source.known_head()?;
-        self.validate_coverage(&state.coverage)?;
+        self.validate_coverage(&state)?;
         if state
             .coverage
             .iter()
@@ -573,8 +729,8 @@ impl PublicHistory {
         }))
     }
 
-    fn validate_coverage(&self, coverage: &[CoverageRange]) -> Result<()> {
-        for ranges in coverage.chunks(LIVE_COVERAGE_BATCH_SIZE) {
+    fn validate_coverage(&self, state: &PublicHistorySnapshot) -> Result<()> {
+        for ranges in state.coverage.chunks(LIVE_COVERAGE_BATCH_SIZE) {
             let numbers = ranges
                 .iter()
                 .map(|range| range.block.number)
@@ -589,13 +745,35 @@ impl PublicHistory {
             if actual.len() != ranges.len() {
                 return Err("incomplete public canonical coverage response".into());
             }
-            if actual
+            if actual.iter().zip(ranges).any(|(block, range)| {
+                block.number != range.block.number || block.hash == B256::ZERO
+            }) {
+                return Err("invalid public canonical coverage header".into());
+            }
+            if let Some((_, changed)) = actual
                 .iter()
                 .zip(ranges)
-                .any(|(block, range)| block != &range.block)
+                .find(|(block, range)| *block != &range.block)
             {
-                self.store.rewind(&self.scope, None)?;
-                return Err("public canonical history changed; rebuild required".into());
+                // Receipt prefetch may be first to see a compact fork. Retain
+                // the verified prefix and bind the rollback to what we read.
+                if let Some(stable) = &state.finalized_head {
+                    let current = match self.source.canonical_blocks(&[stable.number]) {
+                        Some(blocks) => blocks?,
+                        None => vec![self.source.block(stable.number)?],
+                    };
+                    if changed.block.number <= stable.number
+                        || current.as_slice() != std::slice::from_ref(stable)
+                    {
+                        return Err("compact finalized checkpoint conflict".into());
+                    }
+                }
+                self.store.rewind_if_unchanged(
+                    &self.scope,
+                    state.finalized_head.clone(),
+                    Some(state.revision),
+                )?;
+                return Err("public canonical history changed; retry after rollback".into());
             }
         }
         Ok(())
@@ -694,7 +872,7 @@ impl PublicHistory {
         }
         let _guard = lock_public_tasks(&self.store.tasks, cancel)?;
         cancel.check()?;
-        let before = self.snapshot()?;
+        let before = self.validation_snapshot()?;
         if let Some(validation) = validation.filter(|validation| {
             std::ptr::eq(validation.history, self)
                 && before.generation == validation.generation
@@ -702,11 +880,11 @@ impl PublicHistory {
                 && to <= validation.anchor.number
         }) {
             if self.source.block(validation.anchor.number)? != validation.anchor {
-                self.validate_coverage(&before.coverage)?;
+                self.validate_coverage(&before)?;
                 return Err("public scan observation changed before acquisition".into());
             }
         } else {
-            self.validate_coverage(&before.coverage)?;
+            self.validate_coverage(&before)?;
         }
         let mut receipts = std::collections::BTreeMap::new();
         let mut headers = vec![];
@@ -964,7 +1142,7 @@ impl PublicHistory {
         }
         loop {
             cancel.check()?;
-            let state = self.snapshot()?;
+            let state = self.store.receipt_snapshot(&self.scope)?;
             let max = state.coverage.last().map(|r| r.block.number);
             let range = if max.is_none_or(|n| n < target) {
                 let start = max
@@ -981,7 +1159,7 @@ impl PublicHistory {
                     .map(|(f, t)| (f.max(t.saturating_sub(options.page_size - 1)), t))
             };
             let Some((from, to)) = range else {
-                return Ok(state);
+                return self.snapshot();
             };
             self.acquire(from, to, cancel)?;
             progress(&self.snapshot()?)?;

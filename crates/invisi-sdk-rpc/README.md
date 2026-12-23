@@ -15,6 +15,44 @@ Protocol RPC exposes public Note updates and Credit transitions. Account detecti
 
 Native finality is exposed by `rpc::{read_chain_finality, read_transaction_confirmation}` and pure DTOs in `invisi_sdk_protocol::finality`. `EthereumChain` reads native tags; optional custom adapter hooks default to unsupported. Receipt confirmation uses this independent chain, never the broadcaster's optional confirmation claim. Heads require canonical hash, parent, timestamp, and ordering checks, with one bounded retry. Protocol service claims ahead of the primary become unavailable, preserving latest discovery. No depth/time fallback is provided.
 
+## Compact indexed events
+
+Use `ProtocolRpcClient::scan_events` for Protocol RPC v1.4.0 discovery. The client retains the original bounds, direction and optional endpoint hash across cursor pages. It checks the deployment identity and ABI, joins split heights in transaction order and checks each completed interval's upper endpoint against the configured chain reader. Persist coverage only after the callback successfully processes the batch.
+
+```rust,no_run
+# use invisi_sdk_rpc::rpc::*;
+# fn discover<T: RpcTransport, C: CanonicalChain>(client: &ProtocolRpcClient<T,C>, start: u64, end: u64) -> Result<()> {
+let range = EventRange {
+    from_block: start,
+    to_block: end,
+    direction: EventDirection::Backward,
+    block_hash: None,
+};
+client.scan_events(&range, |batch| {
+    for block in &batch.blocks {
+        for tx in &block.transactions {
+            // Each change has its public ABI arguments and a corresponding log.
+            assert_eq!(tx.changes.len(), tx.logs.len());
+        }
+    }
+    // The processed interval includes heights without any changes.
+    let covered = batch.from_block..=batch.block.number;
+    println!("{covered:?}");
+    Ok(())
+})?;
+# Ok(()) }
+```
+
+Each request spans at most 1,000,000 inclusive heights. A nonzero `block_hash` selects exactly `to_block`. Automatic scans can stop early or deliver no callback when the index trails the requested range. Start a new scan for any unprocessed gaps. `get_events(&range, cursor)` exposes one indexed page for lower-level integrations. `event_scanner(&range)` checks continuations one page at a time, including pages containing only fragments. Check `finished()` after each `next_page()`. The SDK rejects pages over 8 MiB, 2,048 fragments or 9,999 changes and limits buffered unfinished pages to 64 MiB.
+
+On a continuation error `-32102` with reason `CURSOR_INVALID` or no error data (RPC v1.4.0), `scan_events` and `event_scanner` recheck the highest delivered endpoint, if any, and restart from the first unfinished height. Each scan allows at most two restarts. An unfinished block restarts at part zero. Completed intervals are never delivered again within the scan. An explicit `ANCHOR_MISMATCH`, an unknown reason, or a failed endpoint check stops the scan. Check canonical history before starting a new scan after an error. Recovery only issues read requests. It never retries a payment.
+
+When the service may be ahead of an independent node, use `get_events_target(through)` with the lower of the node's head and the requested end height. The returned canonical block bounds discovery. For a session scan use `get_event_heads(local_head)` to obtain that target and an independently authenticated native finality checkpoint capped at the target. Missing finality leaves that checkpoint unset. Heights above it remain reversible. Only processed `getEvents` coverage advances progress. `get_event_memberships` checks wallet paths at a selected canonical anchor. The exact status and indexed head methods still authenticate the full advertised head.
+
+A service's coverage claim cannot establish completeness. Compare contract logs from an independent node, including empty intervals, to audit omissions. The chain reader determines the trust model. `TrustedProvider` uses the same service for chain facts. `EthereumChain` can check endpoint headers independently. Use the [session scanner](../invisi-sdk-session/README.md#account-scanning-and-status) for local account recovery.
+
+## Scheduled relay
+
 Scheduled relay quotes add an optional `schedule` with canonical decimal-string
 `publishAfter` and `executeBefore`, and a nonzero lowercase `cancelTokenHash`.
 They use the `ScheduledQuote` EIP-712 type in the unchanged broadcaster domain;

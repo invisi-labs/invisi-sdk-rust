@@ -20,6 +20,12 @@ pub trait CanonicalChain: Send + Sync {
     fn canonical_blocks(&self, _numbers: &[u64]) -> Option<Result<Vec<CanonicalBlock>>> {
         None
     }
+    /// Explicit trust in indexed discovery from this service. Independent readers
+    /// default to full receipt discovery unless the caller requests a compact scan.
+    fn trusts_compact_events(&self, _deployment: &ProtocolDeployment) -> bool {
+        false
+    }
+
     /// Whether live block reads authenticate these exact deployment pins.
     fn validates_deployment_on_block_read(&self, _deployment: &ProtocolDeployment) -> bool {
         false
@@ -194,7 +200,7 @@ fn parse_numbered_block(value: &Value, number: u64) -> Result<CanonicalBlock> {
 }
 
 pub struct ProtocolRpcClient<T: RpcTransport, C: CanonicalChain> {
-    rpc: JsonRpc<T>,
+    pub(super) rpc: JsonRpc<T>,
     pub chain: C,
     deployment: ProtocolDeployment,
 }
@@ -330,6 +336,88 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
         Ok(head)
     }
 
+    /// Authenticate the indexed prefix available to a compact scan. When the
+    /// service is ahead, read only the requested local upper bound. This is a
+    /// planning limit. Only getEvents establishes processed coverage.
+    pub fn get_events_target(&self, through: u64) -> Result<Option<CanonicalBlock>> {
+        Ok(self.event_heads(through, false)?.map(|(target, _)| target))
+    }
+
+    /// Return the discovery target and a separate authenticated rollback checkpoint.
+    /// An unavailable finality tag does not prevent indexed discovery.
+    pub fn get_event_heads(
+        &self,
+        through: u64,
+    ) -> Result<Option<(CanonicalBlock, Option<CanonicalBlock>)>> {
+        self.event_heads(through, true)
+    }
+
+    fn event_heads(
+        &self,
+        through: u64,
+        authenticate_finality: bool,
+    ) -> Result<Option<(CanonicalBlock, Option<CanonicalBlock>)>> {
+        if through > MAX_SAFE_INTEGER || through < self.deployment.protocol.from_block {
+            return Err(Error::Invalid("invalid compact target"));
+        }
+        let status = self.read_status_metadata(authenticate_finality)?;
+        let Some(head) = status.indexed_head else {
+            return Ok(None);
+        };
+        if head.hash == B256::ZERO {
+            return Err(Error::Invalid("invalid compact index hash"));
+        }
+        let number = through.min(head.number);
+        let block = self.chain.block(number)?;
+        if block.number != number
+            || block.hash == B256::ZERO
+            || (number == head.number && block != head)
+        {
+            return Err(Error::Invalid("compact indexed target mismatch"));
+        }
+        self.check_chain_id()?;
+        let checkpoint = status
+            .finality
+            .and_then(|f| f.finalized.block)
+            .filter(|b| b.number >= self.deployment.protocol.from_block)
+            .map(|b| {
+                if b.number > block.number {
+                    block.clone()
+                } else {
+                    b
+                }
+            });
+        if checkpoint
+            .as_ref()
+            .is_some_and(|b| b.number == block.number && b != &block)
+        {
+            return Err(Error::Invalid(
+                "compact finality conflicts with indexed head",
+            ));
+        }
+        Ok(Some((block, checkpoint)))
+    }
+
+    /// Select roots no later than either the index or the caller's observation.
+    /// Authenticate root acceptance at the observation even if the index lags.
+    /// Neither the proof nor the observed head establishes event coverage.
+    pub fn get_event_memberships(
+        &self,
+        inputs: &[MembershipInput],
+        block: &CanonicalBlock,
+    ) -> Result<Vec<Membership>> {
+        if inputs.len() > 256 {
+            return Err(Error::Invalid("membership batch exceeds 256"));
+        }
+        let head = self
+            .get_events_target(block.number)?
+            .ok_or(Error::Invalid("compact membership anchor unavailable"))?;
+        if head.number == block.number && head != *block {
+            return Err(Error::Invalid("compact membership anchor mismatch"));
+        }
+        self.public_memberships_at(inputs, block, Some(head))
+    }
+
     fn read_status_metadata(&self, authenticate_finality: bool) -> Result<ProtocolStatus> {
         self.check_chain_id()?;
         let v = self.rpc.call("invisi_getStatus", json!([]))?;
@@ -454,7 +542,12 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
             self.observe_block(&mut anchors, head)?;
         }
         self.observe_block(&mut anchors, block)?;
-        let mut roots = HashMap::new();
+        let mut roots = MembershipRoots {
+            through: indexed_head
+                .as_ref()
+                .map_or(block.number, |h| h.number.min(block.number)),
+            by_tree: HashMap::new(),
+        };
         let mut known = HashMap::new();
         let mut proofs = Vec::with_capacity(inputs.len());
         for input in inputs {
@@ -482,7 +575,7 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
         input: &MembershipInput,
         block: &CanonicalBlock,
         highest_leaf: u32,
-        roots_cache: &mut HashMap<u64, Vec<RootAnchor>>,
+        roots_cache: &mut MembershipRoots,
         known_cache: &mut HashMap<(u64, B256), bool>,
         anchors: &mut BTreeMap<u64, CanonicalBlock>,
     ) -> Result<Membership> {
@@ -496,7 +589,9 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
         if let Some(root) = input.root {
             field(root)?;
         }
-        if let std::collections::hash_map::Entry::Vacant(entry) = roots_cache.entry(input.tree_id) {
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            roots_cache.by_tree.entry(input.tree_id)
+        {
             let roots = self.rpc.call("invisi_getRoots", json!([input.tree_id]))?;
             let mut roots = roots
                 .as_array()
@@ -507,13 +602,13 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
             roots.sort_by_key(|r| std::cmp::Reverse((r.block.number, r.leaf_count)));
             entry.insert(roots);
         }
-        let roots = &roots_cache[&input.tree_id];
+        let roots = &roots_cache.by_tree[&input.tree_id];
         let mut selected = None;
         for root in roots.iter().cloned() {
             if root.tree_id != input.tree_id || root.leaf_count > 1 << TREE_DEPTH {
                 return Err(Error::Invalid("invalid root metadata"));
             }
-            if root.block.number > block.number
+            if root.block.number > roots_cache.through
                 || root.block.number < self.deployment.protocol.from_block
                 || root.leaf_count <= highest_leaf
                 || input.root.is_some_and(|r| r != root.root)
@@ -590,6 +685,10 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
             block: block.clone(),
         })
     }
+}
+struct MembershipRoots {
+    through: u64,
+    by_tree: HashMap<u64, Vec<RootAnchor>>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RootAnchor {

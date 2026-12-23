@@ -2,6 +2,8 @@
 //! Indexed records are never proof of ownership.
 mod broadcaster_discovery;
 mod client;
+mod events;
+pub use events::*;
 mod finality;
 mod note_confirmation;
 pub use finality::*;

@@ -205,6 +205,7 @@ impl ChainState for Chain {
     }
 }
 struct Source {
+    compact_finalized: std::sync::atomic::AtomicU64,
     membership_hook: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     fork: AtomicBool,
     runtime_hash: Mutex<Option<B256>>,
@@ -223,6 +224,9 @@ struct Source {
     proofs: Mutex<BTreeMap<B256, (u64, u16, [U256; 16], U256)>>,
 }
 impl SessionSource for Source {
+    fn is_offline(&self) -> bool {
+        self.chain.offline.load(Ordering::SeqCst)
+    }
     fn context(&self) -> ProtocolContext {
         self.chain.deployment.unwrap_or_else(context)
     }
@@ -435,6 +439,7 @@ fn harness_for_note_amount(deployment: ProtocolContext, amount: u64) -> Harness 
     let mut proofs = BTreeMap::new();
     proofs.insert(commitment, (1, 0, path, root));
     let source = Arc::new(Source {
+        compact_finalized: Default::default(),
         membership_hook: Mutex::new(None),
         fork: Default::default(),
         runtime_hash: Default::default(),
@@ -2273,6 +2278,9 @@ fn reverse_discovery_replays_credit_successor_after_late_parent() {
     }
 }
 fn reverse_credit_discovery_case(same_wallet: bool, benchmark: bool) {
+    reverse_credit_discovery_fixture(same_wallet, benchmark, false);
+}
+fn reverse_credit_discovery_fixture(same_wallet: bool, benchmark: bool, compact: bool) {
     use crate::credit::{CreditPolicy, CreditState, CreditUsage};
     let h = harness();
     if benchmark {
@@ -2499,6 +2507,9 @@ fn reverse_credit_discovery_case(same_wallet: bool, benchmark: bool) {
         }
     }
     let decryptor = ParentOnly(parent_ciphers);
+    if compact {
+        return compact::check_credit_replay(&h, &decryptor, commitment, credit_commitment);
+    }
     if !benchmark {
         let unmatched = WalletSession::connect(
             Invisi::new(h.chain.clone()),
@@ -6998,3 +7009,5 @@ fn renewed_quote_still_rechecks_expiry_after_journal_write() {
         .broadcaster_id
         .is_none());
 }
+
+mod compact;

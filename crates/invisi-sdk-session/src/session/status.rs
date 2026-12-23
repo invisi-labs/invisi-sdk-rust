@@ -27,6 +27,9 @@ pub struct ScanProgress {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanStatus {
+    /// True while account progress includes compact discovery.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compact_history: bool,
     pub public_through: Option<CanonicalBlock>,
     pub account_through: Option<CanonicalBlock>,
     pub unresolved_count: usize,
@@ -36,6 +39,9 @@ pub struct ScanStatus {
     pub recovery_boundary: u64,
     pub chain_height: Option<u64>,
     pub indexed_height: Option<u64>,
+    /// Last verified rollback checkpoint. Never a discovery target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finalized_height: Option<u64>,
     pub max_scanned_height: Option<u64>,
     pub fully_scanned_height: Option<u64>,
     pub scan_complete: bool,
@@ -169,37 +175,97 @@ pub fn first_scan_range(
         direction: "forward".into(),
     })
 }
+// A public cache can be replaced between reading its fence and reading the
+// wallet summary. Do not certify the old coverage until the next branch check.
+fn status_invalidated(state: &WalletState, public: Option<&PublicHistorySnapshot>) -> bool {
+    state.invalidated
+        || (state.compact_history
+            && state
+                .public_history_generation
+                .zip(public)
+                .is_some_and(|(generation, snapshot)| generation != snapshot.generation))
+}
+
 pub fn scan_status(
     state: &WalletState,
     history: &PublicHistorySnapshot,
     scope: &PublicHistoryScope,
     unresolved_count: usize,
 ) -> ScanStatus {
-    let ranges = if state.invalidated {
+    let invalidated = status_invalidated(state, Some(history));
+    let ranges = if invalidated {
         vec![]
     } else {
         account_coverage(state, scope.deployment_block)
     };
-    let indexed = history
-        .indexed_head
-        .as_ref()
-        .or_else(|| history.coverage.last().map(|r| &r.block))
-        .or(history.through.as_ref());
-    let known = history.known_head.as_ref().or(indexed);
-    let fully = if state.invalidated {
+    let indexed = if state.compact_history || state.compact_indexed_head.is_some() {
+        // A cached historical page cannot tell us how far the RPC indexed.
+        state
+            .compact_indexed_head
+            .iter()
+            .filter(|_| !invalidated)
+            .chain(history.indexed_head.iter())
+            .max_by_key(|head| head.number)
+    } else {
+        history
+            .indexed_head
+            .as_ref()
+            .or_else(|| history.coverage.last().map(|r| &r.block))
+            .or(history.through.as_ref())
+    };
+    let known = if state.compact_history || state.compact_indexed_head.is_some() {
+        history
+            .known_head
+            .iter()
+            .chain(indexed)
+            .max_by_key(|h| h.number)
+    } else {
+        history.known_head.as_ref().or(indexed)
+    };
+    let fully = if invalidated {
         None
     } else {
         state.discovery_through.clone()
     };
     let max = ranges.last().map(|r| r.block.number);
-    let complete = !state.invalidated
-        && known.is_some()
+    // Discovery follows the authenticated index even when the tail can reorg.
+    // Receipt-backed scans still measure progress against the primary head.
+    let finalized = history
+        .finalized_head
+        .as_ref()
+        .filter(|_| state.compact_history && !invalidated);
+    let available = indexed;
+    let goal = if state.compact_history {
+        indexed
+    } else {
+        known
+    };
+    let gaps = goal.map_or_else(Vec::new, |h| {
+        missing_ranges(&ranges, scope.deployment_block, h.number)
+    });
+    let complete = !invalidated
+        && (!state.compact_history || gaps.is_empty())
         && fully
             .as_ref()
-            .zip(known)
+            .zip(goal)
             .is_some_and(|(a, b)| a.number == b.number && a.hash == b.hash);
     let synced = complete && state.credit_replay_from.is_none();
-    let first = indexed.and_then(|h| {
+    let first = available.and_then(|h| {
+        if state.compact_history {
+            // Match CompactScan::walk: catch up an existing tail forward,
+            // otherwise start at the newest outstanding backward window.
+            let mut window = gaps.last()?.clone();
+            if max.is_some_and(|n| n < h.number) {
+                window.direction = "forward".into();
+            } else {
+                window.from_block = window.from_block.max(
+                    window
+                        .to_block
+                        .saturating_sub(crate::rpc::MAX_EVENT_BLOCKS - 1),
+                );
+            }
+            return Some(window);
+        }
         first_scan_range(
             state,
             history,
@@ -210,7 +276,10 @@ pub fn scan_status(
             false,
         )
     });
-    let boundary = state.recovery_boundary.unwrap_or_else(|| {
+    let saved = state
+        .recovery_boundary
+        .filter(|_| !state.compact_history || !invalidated);
+    let boundary = saved.unwrap_or_else(|| {
         first.as_ref().map_or_else(
             || {
                 fully
@@ -220,15 +289,19 @@ pub fn scan_status(
             |r| r.from_block,
         )
     });
-    let gaps = known.map_or_else(Vec::new, |h| {
-        missing_ranges(&ranges, scope.deployment_block, h.number)
-    });
+    let boundary = available
+        .filter(|_| state.compact_history)
+        .map_or(boundary, |h| {
+            boundary
+                .max(scope.deployment_block)
+                .min(h.number.saturating_add(1))
+        });
     let mut suggestions = vec![];
     if let Some(first) = &first {
         if first.direction == "forward" {
             suggestions.push(ScanRange {
                 from_block: first.from_block,
-                to_block: indexed.unwrap().number,
+                to_block: available.unwrap().number,
                 direction: "forward".into(),
             })
         }
@@ -236,7 +309,7 @@ pub fn scan_status(
     let older = if first.as_ref().is_some_and(|r| r.direction == "forward") {
         first.as_ref().unwrap().from_block.checked_sub(1)
     } else {
-        indexed.map(|b| b.number)
+        available.map(|b| b.number)
     };
     if let Some(to) = older {
         suggestions.extend(
@@ -245,11 +318,11 @@ pub fn scan_status(
                 .rev(),
         )
     }
-    let action = if state.invalidated {
+    let action = if invalidated {
         "rebuild"
-    } else if indexed.is_none() {
+    } else if available.is_none() {
         "discover-head"
-    } else if max.is_none_or(|n| n < indexed.unwrap().number) {
+    } else if max.is_none_or(|n| n < available.unwrap().number) {
         "update-head"
     } else if !suggestions.is_empty() {
         "recover-history"
@@ -263,6 +336,7 @@ pub fn scan_status(
         "none"
     };
     ScanStatus {
+        compact_history: state.compact_history,
         public_through: history.through.clone(),
         account_through: fully.clone(),
         unresolved_count,
@@ -272,11 +346,12 @@ pub fn scan_status(
             "unknown"
         }
         .into(),
-        invalidated: state.invalidated,
+        invalidated,
         recovery_start_height: scope.deployment_block,
         recovery_boundary: boundary,
         chain_height: known.map(|b| b.number),
         indexed_height: indexed.map(|b| b.number),
+        finalized_height: finalized.map(|b| b.number),
         max_scanned_height: max,
         fully_scanned_height: fully.map(|b| b.number),
         scan_complete: complete,
@@ -285,7 +360,7 @@ pub fn scan_status(
         suggested_scan_ranges: suggestions,
         next_action: action.into(),
         credit_recovery_pending: state.credit_replay_from.is_some(),
-        progress: known.map(|h| ScanProgress {
+        progress: goal.map(|h| ScanProgress {
             recent: progress(&ranges, boundary, Some(h.number)),
             recovery: progress(&ranges, scope.deployment_block, boundary.checked_sub(1)),
             overall: progress(&ranges, scope.deployment_block, Some(h.number)),
@@ -304,15 +379,41 @@ pub struct FundsStatus {
 }
 impl WalletSession {
     pub fn scan_status(&self) -> Result<ScanStatus> {
+        self.scan_status_for(false)
+    }
+    /// Report receipt-backed progress only. A compact account needs an explicit
+    /// reset before receipt or offline discovery can replace its inventory.
+    pub fn scan_status_with_receipts(&self) -> Result<ScanStatus> {
+        self.scan_status_for(true)
+    }
+    fn scan_status_for(&self, receipts: bool) -> Result<ScanStatus> {
         self.fence_public_history()?;
-        let state = self.store.read_summary(&self.scope.key())?;
+        let mut state = self.store.read_summary(&self.scope.key())?;
         let history = self
             .public_history
             .as_ref()
             .ok_or("scan status requires shared public history")?;
+        let public = if receipts {
+            if state.compact_history {
+                state.compact_indexed_head = None;
+                state.invalidated = true;
+                state.discovery_through = None;
+                state.discovery_ranges.clear();
+            }
+            history.store.receipt_snapshot(&history.scope)?
+        } else {
+            if self.source.trusts_compact_events()
+                && !state.invalidated
+                && state.discovery_ranges.is_empty()
+                && state.discovery_through.is_none()
+            {
+                state.compact_history = true;
+            }
+            history.snapshot()?
+        };
         Ok(scan_status(
             &state,
-            &history.snapshot()?,
+            &public,
             &history.scope,
             state
                 .unresolved_delivery_count
@@ -327,6 +428,7 @@ impl WalletSession {
             .as_ref()
             .map(|h| h.snapshot())
             .transpose()?;
+        let invalidated = status_invalidated(&state, public.as_ref());
         let head = public
             .as_ref()
             .and_then(|h| h.known_head.clone().or(h.indexed_head.clone()))
@@ -347,7 +449,7 @@ impl WalletSession {
                 reserved = reserved
                     .checked_add(note.input.note.amount)
                     .ok_or("funds balance overflow")?
-            } else if fresh && !state.invalidated {
+            } else if fresh && !invalidated {
                 spendable = spendable
                     .checked_add(note.input.note.amount)
                     .ok_or("funds balance overflow")?
@@ -357,10 +459,10 @@ impl WalletSession {
             token_address: token,
             spendable_known: spendable,
             reserved_known: reserved,
-            checked_through: if fresh { head } else { None },
-            are_funds_spendable: !state.invalidated && spendable > U256::ZERO,
+            checked_through: if fresh && !invalidated { head } else { None },
+            are_funds_spendable: !invalidated && spendable > U256::ZERO,
             requires_preparation_validation: true,
-            invalidated: state.invalidated,
+            invalidated,
         })
     }
 }

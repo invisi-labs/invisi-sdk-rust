@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.14
+
+- Scan compact events, track verified indexed coverage, and reconcile wallet history after cursor loss or chain forks while preserving pending claims and submission authority.
+- Reuse compact history and verify wallet inventory incrementally to reduce repeated sync reads, with regression coverage for branch changes, interrupted scans and payment recovery.
+- Align all nine public crates, exact sibling dependencies, lockfile, current documentation and release tooling at 1.3.14. Private examples remain 0.1.0; C ABI and proving-resource pins are unchanged. Preserve the compatible Protocol `syn-solidity` 1.7.3 constraint for fresh consumers.
+
 ## 1.3.13
 
 - Ignore unknown fields in IPP responses while keeping input validation strict. Validate numeric limits per field.

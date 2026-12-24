@@ -30,6 +30,9 @@ pub struct ScanStatus {
     /// True while account progress includes compact discovery.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub compact_history: bool,
+    /// A separate inventory audit can run after publishing the scan result.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inventory_review_due: bool,
     pub public_through: Option<CanonicalBlock>,
     pub account_through: Option<CanonicalBlock>,
     pub unresolved_count: usize,
@@ -337,6 +340,7 @@ pub fn scan_status(
     };
     ScanStatus {
         compact_history: state.compact_history,
+        inventory_review_due: !invalidated && state.inventory_review_due(),
         public_through: history.through.clone(),
         account_through: fully.clone(),
         unresolved_count,
@@ -436,8 +440,7 @@ impl WalletSession {
         let mut spendable = U256::ZERO;
         let mut reserved = U256::ZERO;
         let fresh = state
-            .observed_through
-            .as_ref()
+            .inventory_checked_through()
             .zip(head.as_ref())
             .is_some_and(|(checked, head)| checked == head);
         for note in state

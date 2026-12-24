@@ -764,6 +764,16 @@ pub trait ChainState: Send + Sync {
 
     fn context(&self) -> ProtocolContext;
     fn snapshot(&self) -> Result<CanonicalBlock>;
+    fn discovery_headers(
+        &self,
+        _numbers: &[u64],
+        _check_code: bool,
+    ) -> Result<Option<crate::rpc::DiscoveryHeaders>> {
+        Ok(None)
+    }
+    fn compact_snapshot(&self) -> Result<CanonicalBlock> {
+        self.canonical_snapshot()
+    }
     /// Obtain a fresh chain snapshot with a canonical block check on the same reader.
     fn canonical_snapshot(&self) -> Result<CanonicalBlock> {
         let block = self.snapshot()?;
@@ -778,6 +788,10 @@ pub trait ChainState: Send + Sync {
         self.snapshot().map(|block| block.timestamp)
     }
     fn canonical(&self, block: &CanonicalBlock) -> Result<()>;
+    /// Check a bounded group of historical headers against the independent live reader.
+    fn canonical_batch(&self, blocks: &[CanonicalBlock]) -> Result<()> {
+        blocks.iter().try_for_each(|block| self.canonical(block))
+    }
     fn canonical_anchor(&self, number: u64, hash: B256) -> Result<()> {
         let block = self.snapshot()?;
         if block.number != number || block.hash != hash {
@@ -898,6 +912,32 @@ impl<C: CanonicalHead> ChainState for RpcChainState<C> {
             protocol_address: address_word(self.deployment.protocol.address),
         }
     }
+    fn discovery_headers(
+        &self,
+        numbers: &[u64],
+        check_code: bool,
+    ) -> Result<Option<crate::rpc::DiscoveryHeaders>> {
+        self.chain
+            .discovery_headers(&self.deployment, numbers, check_code)
+            .map_err(|e| e.to_string())
+    }
+    fn compact_snapshot(&self) -> Result<CanonicalBlock> {
+        let protocol = &self.deployment.protocol;
+        let Some((block, chain, code)) = self
+            .chain
+            .compact_deployment(protocol.address)
+            .map_err(|e| e.to_string())?
+        else {
+            return self.canonical_snapshot();
+        };
+        if chain != self.context().chain_id
+            || block.number < protocol.from_block
+            || keccak256(code) != protocol.runtime_code_hash
+        {
+            return Err("compact deployment mismatch".into());
+        }
+        Ok(block)
+    }
     fn snapshot(&self) -> Result<CanonicalBlock> {
         let block = self.chain.head().map_err(|e| e.to_string())?;
         if block.number < self.deployment.protocol.from_block {
@@ -934,6 +974,18 @@ impl<C: CanonicalHead> ChainState for RpcChainState<C> {
             return Err("chain reorganization".into());
         }
         Ok(())
+    }
+    fn canonical_batch(&self, blocks: &[CanonicalBlock]) -> Result<()> {
+        let numbers = blocks.iter().map(|b| b.number).collect::<Vec<_>>();
+        match self.chain.canonical_blocks(&numbers) {
+            Some(result) => {
+                if result.map_err(|e| e.to_string())? != blocks {
+                    return Err("chain reorganization".into());
+                }
+                Ok(())
+            }
+            None => blocks.iter().try_for_each(|block| self.canonical(block)),
+        }
     }
     fn canonical_anchor(&self, number: u64, hash: B256) -> Result<()> {
         let block = self.chain.block(number).map_err(|e| e.to_string())?;

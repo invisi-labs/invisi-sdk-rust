@@ -127,6 +127,7 @@ impl WalletSession {
             }
             credit.revoked = credit.status == 2;
         }
+        state.compact_inventory = None;
         state.observed_through = Some(anchor.clone());
         state.preparation_snapshot = None;
         self.invisi.chain.canonical(&anchor)?;

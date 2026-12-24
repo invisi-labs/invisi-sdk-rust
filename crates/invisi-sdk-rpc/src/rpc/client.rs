@@ -46,6 +46,10 @@ pub trait CanonicalChain: Send + Sync {
     fn confirmation_receipt(&self, _hash: B256) -> Result<Option<CanonicalReceipt>> {
         Err(Error::FinalityUnsupported)
     }
+    /// Read an indexed discovery endpoint and its network identity together.
+    fn compact_header(&self, number: u64) -> Result<(CanonicalBlock, u64)> {
+        Ok((self.block(number)?, self.chain_id()?))
+    }
     fn chain_id(&self) -> Result<u64>;
     fn block(&self, number: u64) -> Result<CanonicalBlock>;
     fn code_at(&self, address: Address, block: Option<u64>) -> Result<Vec<u8>>;
@@ -61,6 +65,37 @@ impl<T: RpcTransport> EthereumChain<T> {
         }
     }
 }
+impl<T: RpcTransport> EthereumChain<T> {
+    /// Only explicitly unsupported batch transports may fall back to singles.
+    fn compact_batch(&self, requests: &[(&str, Value)]) -> Result<Option<Vec<Value>>> {
+        match self.rpc.batch(requests) {
+            Err(Error::Remote {
+                code: -32601 | -32602 | -32004,
+                ..
+            })
+            | Err(Error::Http {
+                status: 400 | 405 | 413 | 501,
+                ..
+            }) => Ok(None),
+            other => other.map(Some),
+        }
+    }
+
+    pub fn batched_compact_header(&self, number: u64) -> Result<(CanonicalBlock, u64)> {
+        let Some(rows) = self.compact_batch(&[
+            (
+                "eth_getBlockByNumber",
+                json!([format!("0x{number:x}"), false]),
+            ),
+            ("eth_chainId", json!([])),
+        ])?
+        else {
+            return Ok((self.block(number)?, self.chain_id()?));
+        };
+        Ok((parse_numbered_block(&rows[0], number)?, quantity(&rows[1])?))
+    }
+}
+
 pub(super) fn quantity(v: &Value) -> Result<u64> {
     let s = v
         .as_str()
@@ -165,6 +200,55 @@ impl<T: RpcTransport> CanonicalChain for EthereumChain<T> {
     }
     fn canonical_blocks(&self, numbers: &[u64]) -> Option<Result<Vec<CanonicalBlock>>> {
         self.blocks(numbers)
+    }
+    fn calls(
+        &self,
+        address: Address,
+        inputs: &[Vec<u8>],
+        block: &CanonicalBlock,
+    ) -> Option<Result<Vec<Vec<u8>>>> {
+        if inputs.len() <= 1 {
+            return None;
+        }
+        if inputs.len() > 20 {
+            return Some(Err(Error::Invalid("Ethereum call batch exceeds 20")));
+        }
+        // Pin every read to one height and reject the whole result if its branch changes.
+        let check_anchor = || {
+            if self.block(block.number)? != *block {
+                return Err(Error::Invalid("Ethereum call batch anchor changed"));
+            }
+            Ok(())
+        };
+        if let Err(error) = check_anchor() {
+            return Some(Err(error));
+        }
+        let tag = format!("0x{:x}", block.number);
+        let requests = inputs
+            .iter()
+            .map(|input| {
+                (
+                    "eth_call",
+                    json!([{"to":address,"data":format!("0x{}",hex::encode(input))},tag]),
+                )
+            })
+            .collect::<Vec<_>>();
+        match self.rpc.batch(&requests) {
+            Err(Error::Http {
+                status: 405 | 415 | 501,
+                ..
+            })
+            | Err(Error::Remote {
+                code: -32601 | -32004,
+                ..
+            }) => None,
+            result => Some(result.and_then(|rows| {
+                check_anchor()?;
+                rows.iter()
+                    .map(|row| Ok(bytes(row, 0, 32 << 20)?))
+                    .collect()
+            })),
+        }
     }
     fn code_at(&self, address: Address, block: Option<u64>) -> Result<Vec<u8>> {
         bytes(
@@ -316,7 +400,10 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
         Ok(())
     }
     pub fn get_status(&self) -> Result<ProtocolStatus> {
-        let status = self.read_status_metadata(true)?;
+        let mut status = self.read_status_metadata(true)?;
+        status.finality = status
+            .finality
+            .map(|claim| authenticate_claim(&self.chain, claim));
         if let Some(head) = &status.indexed_head {
             self.canonical(head)?;
         }
@@ -368,18 +455,42 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
             return Err(Error::Invalid("invalid compact index hash"));
         }
         let number = through.min(head.number);
-        let block = self.chain.block(number)?;
+        let (block, chain_id) = self.chain.compact_header(number)?;
+        if chain_id != self.deployment.chain_id()? {
+            return Err(Error::Invalid("chain deployment mismatch"));
+        }
         if block.number != number
             || block.hash == B256::ZERO
             || (number == head.number && block != head)
         {
             return Err(Error::Invalid("compact indexed target mismatch"));
         }
-        self.check_chain_id()?;
         let checkpoint = status
             .finality
             .and_then(|f| f.finalized.block)
             .filter(|b| b.number >= self.deployment.protocol.from_block)
+            // Compact discovery needs only a rollback checkpoint. Other callers
+            // still authenticate all three tags through get_status().
+            .filter(|candidate| {
+                let Ok(Some(native)) = self.chain.block_by_tag(FinalityTag::Finalized) else {
+                    return false;
+                };
+                if native.number < candidate.number
+                    || (native.number == candidate.number && native != *candidate)
+                {
+                    return false;
+                }
+                if native.number != candidate.number
+                    && self.chain.block(native.number).ok().as_ref() != Some(&native)
+                {
+                    return false;
+                }
+                if candidate.number == block.number {
+                    candidate == &block
+                } else {
+                    self.chain.block(candidate.number).ok().as_ref() == Some(candidate)
+                }
+            })
             .map(|b| {
                 if b.number > block.number {
                     block.clone()
@@ -418,8 +529,14 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
         self.public_memberships_at(inputs, block, Some(head))
     }
 
-    fn read_status_metadata(&self, authenticate_finality: bool) -> Result<ProtocolStatus> {
+    fn read_status_metadata(&self, include_finality: bool) -> Result<ProtocolStatus> {
         self.check_chain_id()?;
+        self.discovery_status(include_finality)
+    }
+
+    /// Scheduling metadata only. The compact reader independently checks
+    /// the chain identity and all reversible anchors after the page arrives.
+    pub fn discovery_status(&self, include_finality: bool) -> Result<ProtocolStatus> {
         let v = self.rpc.call("invisi_getStatus", json!([]))?;
         self.versions(&v)?;
         if ProtocolDeployment::parse(&v["deployment"])? != self.deployment {
@@ -442,8 +559,7 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
             .get("finality")
             .map(ChainFinality::parse)
             .transpose()?
-            .filter(|_| authenticate_finality)
-            .map(|claim| authenticate_claim(&self.chain, claim));
+            .filter(|_| include_finality);
         Ok(ProtocolStatus {
             indexed_head: head,
             finality,
@@ -1582,10 +1698,111 @@ impl<T: RpcTransport> ChainTransactions for EthereumChain<T> {
     }
 }
 
+/// One live response for a bounded set of discovery anchors.
+pub struct DiscoveryHeaders {
+    pub blocks: Vec<CanonicalBlock>,
+    pub finalized: Option<CanonicalBlock>,
+}
+
 pub trait CanonicalHead: CanonicalChain {
+    fn discovery_headers(
+        &self,
+        _deployment: &ProtocolDeployment,
+        _numbers: &[u64],
+        _check_code: bool,
+    ) -> Result<Option<DiscoveryHeaders>> {
+        Ok(None)
+    }
     fn head(&self) -> Result<CanonicalBlock>;
+    /// Optional live, numbered deployment check used only by background scans.
+    fn compact_deployment(
+        &self,
+        _address: Address,
+    ) -> Result<Option<(CanonicalBlock, u64, Vec<u8>)>> {
+        Ok(None)
+    }
 }
 impl<T: RpcTransport> CanonicalHead for EthereumChain<T> {
+    fn discovery_headers(
+        &self,
+        deployment: &ProtocolDeployment,
+        numbers: &[u64],
+        check_code: bool,
+    ) -> Result<Option<DiscoveryHeaders>> {
+        if numbers.is_empty() || numbers.len() > 17 {
+            return Ok(None);
+        }
+        let mut query = vec![
+            ("eth_chainId", json!([])),
+            ("eth_getBlockByNumber", json!(["finalized", false])),
+        ];
+        for n in numbers {
+            query.push(("eth_getBlockByNumber", json!([format!("0x{n:x}"), false])));
+        }
+        if check_code {
+            let n = numbers.iter().max().unwrap();
+            query.push((
+                "eth_getCode",
+                json!([deployment.protocol.address, format!("0x{n:x}")]),
+            ));
+        }
+        let Some(rows) = self.compact_batch(&query)? else {
+            return Ok(None);
+        };
+        if quantity(&rows[0])? != deployment.chain_id()? {
+            return Err(Error::Invalid("compact chain mismatch"));
+        }
+        if check_code {
+            let code = bytes(&rows[2 + numbers.len()], 0, 32 << 20)?;
+            if alloy_primitives::keccak256(code) != deployment.protocol.runtime_code_hash {
+                return Err(Error::Invalid("compact deployment mismatch"));
+            }
+        }
+        let mut blocks = Vec::with_capacity(numbers.len());
+        for (row, n) in rows[2..].iter().zip(numbers) {
+            if row.is_null() {
+                return Ok(None);
+            }
+            blocks.push(parse_numbered_block(row, *n)?);
+        }
+        let finalized = if rows[1].is_null() {
+            None
+        } else {
+            Some(parse_numbered_block(
+                &rows[1],
+                quantity(&rows[1]["number"])?,
+            )?)
+        };
+        Ok(Some(DiscoveryHeaders { blocks, finalized }))
+    }
+    fn compact_deployment(
+        &self,
+        address: Address,
+    ) -> Result<Option<(CanonicalBlock, u64, Vec<u8>)>> {
+        let head = match self.block_by_tag(FinalityTag::Latest) {
+            Ok(Some(b)) if b.hash != B256::ZERO => b,
+            Err(Error::FinalityUnsupported) => return Ok(None),
+            Err(e) => return Err(e),
+            _ => return Err(Error::Invalid("compact chain head unavailable")),
+        };
+        let tag = format!("0x{:x}", head.number);
+        let Some(rows) = self.compact_batch(&[
+            ("eth_chainId", json!([])),
+            ("eth_getCode", json!([address, tag])),
+            ("eth_getBlockByNumber", json!([tag, false])),
+        ])?
+        else {
+            return Ok(None);
+        };
+        if parse_numbered_block(&rows[2], head.number)? != head {
+            return Err(Error::Invalid("compact deployment anchor changed"));
+        }
+        Ok(Some((
+            head,
+            quantity(&rows[0])?,
+            bytes(&rows[1], 0, 32 << 20)?,
+        )))
+    }
     fn head(&self) -> Result<CanonicalBlock> {
         self.block(quantity(&self.rpc.call("eth_blockNumber", json!([]))?)?)
     }

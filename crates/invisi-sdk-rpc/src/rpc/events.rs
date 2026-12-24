@@ -64,7 +64,7 @@ fn wire_address<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Address,
     address(&Value::deserialize(d)?).map_err(D::Error::custom)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EventChange {
     pub log_index: u32,
@@ -74,7 +74,7 @@ pub struct EventChange {
     pub args: Value,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EventTransaction {
     pub tx_index: u64,
@@ -87,7 +87,7 @@ pub struct EventTransaction {
     pub logs: Vec<CanonicalLog>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EventBlock {
     pub height: u64,
@@ -114,7 +114,7 @@ impl EventBlock {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EventCoverage {
     pub from: u64,
@@ -123,7 +123,7 @@ pub struct EventCoverage {
     pub end_hash: B256,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EventPage {
     pub compact_version: u32,
@@ -184,6 +184,20 @@ fn check_next_part(last: &EventBlock, next: &EventBlock) -> Result<()> {
 }
 
 impl EventPage {
+    pub fn encoded_bytes(&self) -> usize {
+        self.encoded_bytes
+    }
+
+    /// Multi-page blocks must always be handled by EventScanner.
+    pub fn complete_interval(&self, start: u64, end: u64) -> bool {
+        self.next_cursor.is_none()
+            && self
+                .covered
+                .as_ref()
+                .is_some_and(|c| c.from == start && c.through == end)
+            && self.blocks.iter().all(|b| b.part == 0 && b.parts == 1)
+    }
+
     fn parse(
         value: Value,
         deployment: &ProtocolDeployment,
@@ -571,10 +585,10 @@ impl EventScanner<'_> {
             }
         }
         let batch = if let Some(covered) = page.covered {
-            let anchor = self.chain.block(covered.through)?;
+            let (anchor, chain_id) = self.chain.compact_header(covered.through)?;
             if anchor.hash != covered.end_hash
                 || anchor.number != covered.through
-                || self.chain.chain_id()? != self.deployment.chain_id()?
+                || chain_id != self.deployment.chain_id()?
             {
                 return Err(Error::Invalid("compact canonical endpoint mismatch"));
             }

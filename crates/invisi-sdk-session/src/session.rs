@@ -81,6 +81,10 @@ pub struct UnresolvedDelivery {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WalletState {
+    /// Incremental compact scan metadata. Stored atomically with the wallet,
+    /// never shared with another account or the public history cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_inventory: Option<CompactInventory>,
     #[serde(default)]
     pub preparation_snapshot: Option<RetainedPreparation>,
     pub format_version: u32,
@@ -139,6 +143,7 @@ impl Default for WalletState {
     fn default() -> Self {
         Self {
             preparation_snapshot: None,
+            compact_inventory: None,
             format_version: 2,
             scope: None,
             revision: 0,
@@ -182,6 +187,7 @@ pub(crate) fn credit_key(commitment: B256, role: CreditRole) -> String {
 }
 #[derive(Clone)]
 pub struct WalletSession {
+    discovery: Option<Arc<sync::Discovery>>,
     validated_snapshot: Arc<std::sync::Mutex<Option<[u8; 32]>>>,
     pub(crate) invisi: Invisi,
     pub(crate) wallet: Wallet,
@@ -245,6 +251,7 @@ impl WalletSession {
             owner_address: wallet.owner_address(),
         };
         let mut session = Self {
+            discovery: None,
             validated_snapshot: Arc::new(std::sync::Mutex::new(None)),
             invisi,
             wallet,
@@ -494,7 +501,7 @@ impl WalletSession {
             } else {
                 Some(known - reserved)
             },
-            checked_through: state.observed_through,
+            checked_through: state.inventory_checked_through().cloned(),
             invalidated: state.invalidated,
         })
     }

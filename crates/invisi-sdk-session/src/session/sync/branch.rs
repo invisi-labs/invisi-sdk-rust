@@ -97,6 +97,59 @@ impl WalletSession {
         Ok(current == *old)
     }
 
+    /// Only a previously committed, freshly rechecked checkpoint of this
+    /// store may cover old endpoints. Never use the incoming finalized tag:
+    /// a fork in the old tail may already be below that new tag.
+    pub(super) fn coverage_matches<'a>(
+        &self,
+        endpoints: impl Iterator<Item = &'a CanonicalBlock>,
+        stable: Option<&CanonicalBlock>,
+        conflict: &'static str,
+        known: &CanonicalBlock,
+        verified: &mut BTreeMap<u64, CanonicalBlock>,
+    ) -> Result<bool> {
+        let mut pending = BTreeMap::new();
+        for old in endpoints {
+            if stable.is_some_and(|s| old.number <= s.number) {
+                // Keep same-height and adjacent-hash consistency checks local.
+                remember_header(verified, old).map_err(|_| conflict)?;
+            } else if old.number > known.number {
+                return Err("primary chain behind compact observation".into());
+            } else if verified.get(&old.number) != Some(old) {
+                pending.entry(old.number).or_insert_with(Vec::new).push(old);
+            }
+        }
+        let numbers = pending.keys().copied().collect::<Vec<_>>();
+        let mut matches = true;
+        for group in numbers.chunks(20) {
+            let current = match self.source.canonical_blocks(group) {
+                Some(blocks) => blocks?,
+                None => group
+                    .iter()
+                    .map(|n| self.source.block(*n))
+                    .collect::<Result<Vec<_>>>()?,
+            };
+            if current.len() != group.len()
+                || current
+                    .iter()
+                    .zip(group)
+                    .any(|(b, n)| b.number != *n || b.hash == B256::ZERO)
+            {
+                return Err("invalid compact reorg headers".into());
+            }
+            // A failed batch or inconsistent reader must never authorize a rewind.
+            self.invisi.chain.canonical_batch(&current)?;
+            for block in current {
+                if pending[&block.number].iter().all(|old| **old == block) {
+                    remember_header(verified, &block)?;
+                } else {
+                    matches = false;
+                }
+            }
+        }
+        Ok(matches)
+    }
+
     // An expiration can release a Note before the next wallet scan. If the
     // tip has fallen back, a competing draft must not cross a handoff first.
     pub(in crate::session) fn verify_uncovered_outcomes(&self, state: &WalletState) -> Result<()> {
@@ -181,6 +234,28 @@ impl WalletSession {
             remember_header(&mut verified, checkpoint)?;
         }
         if reset {
+            return Ok(());
+        }
+        // Post-submit receipt reconciliation shares the compact wallet's
+        // durable floor. Legacy/offline receipt discovery keeps its own rules.
+        if state.compact_history {
+            let endpoints = state
+                .discovery_ranges
+                .iter()
+                .map(|r| &r.block)
+                .chain(state.discovery_through.iter())
+                .chain(state.observed_through.iter());
+            if !self.coverage_matches(
+                endpoints,
+                state.compact_checkpoint.as_ref(),
+                "wallet coverage conflicts with finalized history",
+                known,
+                &mut verified,
+            )? {
+                self.invisi.chain.canonical(known)?;
+                self.invalidate_receipt_branch(state)?;
+                return Err("receipt history changed; rebuild required".into());
+            }
             return Ok(());
         }
         // Offline discovery deliberately has no live inventory observation.

@@ -45,6 +45,17 @@ struct Wrapped {
     trusted: bool,
 }
 impl SessionSource for Wrapped {
+    fn discovery_status(&self) -> Result<Option<rpc::ProtocolStatus>> {
+        Ok(Some(rpc::ProtocolStatus {
+            indexed_head: Some(self.indexed_head()?),
+            finality: None,
+        }))
+    }
+    fn discovery_page(&self, range: &rpc::EventRange) -> Result<rpc::EventPage> {
+        self.client
+            .get_events(range, None)
+            .map_err(|e| e.to_string())
+    }
     fn context(&self) -> ProtocolContext {
         self.source.context()
     }
@@ -75,6 +86,14 @@ impl SessionSource for Wrapped {
             return Ok(self.source.chain.current_block(n));
         }
         self.source.block(n)
+    }
+    fn canonical_blocks(&self, numbers: &[u64]) -> Option<Result<Vec<CanonicalBlock>>> {
+        self.source
+            .compact_batches
+            .lock()
+            .unwrap()
+            .push(numbers.to_vec());
+        Some(numbers.iter().map(|n| self.block(*n)).collect())
     }
     fn receipt(&self, hash: B256) -> Result<Option<CanonicalReceipt>> {
         self.source.receipt(hash)
@@ -181,6 +200,11 @@ fn project(receipt: &CanonicalReceipt) -> Value {
                     "creditLeafIndices":indices,"creditDeliveries":deliveries
                 }))
             }
+            P::NoteStateTransition::SIGNATURE_HASH => {
+                let e = event::<P::NoteStateTransition>(log);
+                let sources = e.sources.iter().map(|s|json!({"treeId":s.treeId.to_string(),"merkleRoot":s.merkleRoot})).collect::<Vec<_>>();
+                ("NoteStateTransition",json!({"operationId":e.operationId,"sources":sources,"nullifiers":e.nullifiers}))
+            }
             P::NoteOperation::SIGNATURE_HASH => {
                 let e = event::<P::NoteOperation>(log);
                 ("NoteOperation",json!({"operationId":e.operationId,"token":e.token,"kind":e.kind.to_string(),
@@ -236,6 +260,37 @@ fn trusted_note_uses_local_detection_membership_spending_checks_and_a_separate_a
         .unwrap();
     assert_eq!(public.acquire_offline(0, 10).unwrap().0.receipts.len(), 1);
     assert_eq!(h.source.receipt_reads.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn compact_inventory_refresh_observes_spending_without_preparing_proofs_or_redownloading() {
+    let h = harness();
+    let (s, script) = session(&h, true, vec![first(&h)]);
+    let refresh = || {
+        s.scan_compact_with_behavior(
+            &AppDecryptor::default(),
+            ScanOptions::default(),
+            RefreshBehavior {
+                inventory_only: true,
+            },
+            &CancellationToken::default(),
+            |_| Ok(()),
+        )
+        .unwrap();
+        s.snapshot().unwrap()
+    };
+    let first = refresh();
+    assert!(first.preparation_snapshot.is_none());
+    let input = &first.notes[&h.commitment];
+    assert!(!input.spent);
+    assert!(script.lock().unwrap().is_empty());
+    let reads = h.source.membership_reads.load(Ordering::SeqCst);
+    h.chain.spent.lock().unwrap().insert(input.nullifier);
+    let next = refresh();
+    assert!(next.notes[&h.commitment].spent);
+    assert_eq!(next.discovery_through, first.discovery_through);
+    assert_eq!(h.source.membership_reads.load(Ordering::SeqCst), reads);
+    assert_eq!(h.source.receipt_reads.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -349,6 +404,129 @@ fn million_height_ranges_clip_retry_real_gaps_and_leave_pending_resets_untouched
         .unwrap();
     assert!(s.scan_status().unwrap().is_synced);
     assert_eq!(s.scan_status().unwrap().finalized_height, None);
+    assert!(script.lock().unwrap().is_empty());
+}
+
+#[test]
+fn compact_reopen_only_rechecks_reversible_gaps_and_batches_the_first_verification() {
+    for finalized in [0, 300] {
+        let h = harness();
+        h.chain.height.store(320, Ordering::SeqCst);
+        h.source.indexed_height.store(320, Ordering::SeqCst);
+        h.source
+            .compact_finalized
+            .store(finalized, Ordering::SeqCst);
+        let (s, script) = session(
+            &h,
+            true,
+            vec![(
+                request(320, 320, "backward"),
+                page(320, 320, "backward", vec![]),
+            )],
+        );
+        let options = ScanOptions {
+            from_block: Some(320),
+            to_block: Some(320),
+            ..Default::default()
+        };
+        s.scan(&AppDecryptor::default(), options.clone()).unwrap();
+        let mut state = s.snapshot().unwrap();
+        let history = s.public_history.as_ref().unwrap();
+        let generation = history.snapshot().unwrap().generation;
+        let ranges = (1..300)
+            .step_by(2)
+            .map(|i| crate::public_history::CoverageRange {
+                from_block: i,
+                block: block(i),
+            })
+            .collect::<Vec<_>>();
+        for range in &ranges {
+            history
+                .store
+                .record_compact_coverage(&history.scope, range.clone(), generation)
+                .unwrap();
+        }
+        state.discovery_ranges.splice(..0, ranges);
+        s.commit(state).unwrap();
+        // A newly reported finalized height is not evidence for the old records.
+        h.source.compact_finalized.store(310, Ordering::SeqCst);
+        let before = h.source.block_reads.load(Ordering::SeqCst);
+        h.source.compact_batches.lock().unwrap().clear();
+        s.scan(&AppDecryptor::default(), options).unwrap();
+        let batches = h.source.compact_batches.lock().unwrap();
+        // Old and new finality anchors share one independent batch. Only
+        // ranges not yet covered by the old anchor require additional reads.
+        let (anchors, ranges) = batches.split_first().unwrap();
+        if finalized == 0 {
+            assert_eq!(anchors, &[310]);
+            assert_eq!(ranges.len(), 8);
+            assert!(ranges.iter().all(|b| b.len() <= 20));
+            assert_eq!(ranges.concat(), (1..300).step_by(2).collect::<Vec<_>>());
+        } else {
+            assert_eq!(anchors, &[300, 310]);
+            assert!(ranges.is_empty());
+            assert!(h.source.block_reads.load(Ordering::SeqCst) - before < 10);
+        }
+        assert_eq!(s.snapshot().unwrap().discovery_ranges.len(), 151);
+        assert!(!s.scan_status().unwrap().is_synced);
+        drop(batches);
+        script.lock().unwrap().push_back((
+            request(0, 319, "backward"),
+            page(0, 319, "backward", vec![]),
+        ));
+        s.scan_compact(
+            &AppDecryptor::default(),
+            ScanOptions {
+                from_block: Some(0),
+                to_block: Some(319),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(s.scan_status().unwrap().is_synced);
+        assert_eq!(s.snapshot().unwrap().discovery_ranges.len(), 1);
+        assert!(script.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn joined_history_does_not_apply_the_same_delivery_twice() {
+    let h = harness();
+    let note = project(&h.source.receipt.lock().unwrap());
+    let (s, script) = session(
+        &h,
+        true,
+        vec![
+            (
+                request(10, 10, "backward"),
+                page(10, 10, "backward", vec![note.clone()]),
+            ),
+            (request(20, 20, "forward"), page(20, 20, "forward", vec![])),
+            (
+                request(0, 19, "backward"),
+                page(0, 19, "backward", vec![note]),
+            ),
+        ],
+    );
+    let scan = |from, to| {
+        s.scan_compact(
+            &AppDecryptor::default(),
+            ScanOptions {
+                from_block: Some(from),
+                to_block: Some(to),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(scan(10, 10).notes, 1);
+    h.chain.height.store(20, Ordering::SeqCst);
+    h.source.indexed_height.store(20, Ordering::SeqCst);
+    scan(20, 20);
+    assert_eq!(s.scan_status().unwrap().unscanned_ranges.len(), 2);
+    assert_eq!(scan(0, 19).notes, 0);
+    assert_eq!(s.snapshot().unwrap().notes.len(), 1);
+    assert!(s.scan_status().unwrap().is_synced);
     assert!(script.lock().unwrap().is_empty());
 }
 
@@ -1763,3 +1941,5 @@ fn historical_coverage_without_an_index_observation_cannot_report_completion() {
     assert!(status.progress.is_none());
     assert_eq!(status.next_action, "discover-head");
 }
+
+mod incremental;

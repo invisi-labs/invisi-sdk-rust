@@ -66,6 +66,7 @@ struct Chain {
     fork_from: std::sync::atomic::AtomicU64,
     source_anchors: AtomicBool,
     spent: Mutex<BTreeSet<B256>>,
+    discovery_reads: Mutex<Vec<(Vec<u64>, bool)>>,
     nullifier_reads: std::sync::atomic::AtomicUsize,
     nonce_reads: std::sync::atomic::AtomicUsize,
     snapshot_reads: std::sync::atomic::AtomicUsize,
@@ -96,6 +97,21 @@ impl Chain {
     }
 }
 impl ChainState for Chain {
+    fn discovery_headers(
+        &self,
+        numbers: &[u64],
+        check_code: bool,
+    ) -> Result<Option<crate::rpc::DiscoveryHeaders>> {
+        self.online()?;
+        self.discovery_reads
+            .lock()
+            .unwrap()
+            .push((numbers.to_vec(), check_code));
+        Ok(Some(crate::rpc::DiscoveryHeaders {
+            blocks: numbers.iter().map(|n| self.current_block(*n)).collect(),
+            finalized: Some(self.current_block(self.height.load(Ordering::SeqCst))),
+        }))
+    }
     fn validate_submission_network(&self) -> Result<()> {
         self.online()?;
         if let Some(hook) = self.network_read_hook.lock().unwrap().take() {
@@ -213,6 +229,7 @@ struct Source {
     indexed_height: std::sync::atomic::AtomicU64,
     indexed_reads: std::sync::atomic::AtomicUsize,
     block_reads: std::sync::atomic::AtomicUsize,
+    compact_batches: Mutex<Vec<Vec<u64>>>,
     read_latency_ms: std::sync::atomic::AtomicU64,
     membership_reads: std::sync::atomic::AtomicUsize,
     membership_batches: std::sync::atomic::AtomicUsize,
@@ -447,6 +464,7 @@ fn harness_for_note_amount(deployment: ProtocolContext, amount: u64) -> Harness 
         indexed_height: std::sync::atomic::AtomicU64::new(10),
         indexed_reads: Default::default(),
         block_reads: Default::default(),
+        compact_batches: Default::default(),
         read_latency_ms: Default::default(),
         membership_batches: std::sync::atomic::AtomicUsize::new(0),
         membership_reads: Default::default(),

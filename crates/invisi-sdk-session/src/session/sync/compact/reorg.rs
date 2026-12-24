@@ -11,6 +11,7 @@ impl WalletSession {
         known: &CanonicalBlock,
         checkpoint: Option<CanonicalBlock>,
         reset: bool,
+        prechecked: Option<BTreeMap<u64, CanonicalBlock>>,
     ) -> Result<(WalletState, Option<CanonicalBlock>, CanonicalBlock)> {
         let deployment = self.source.deployment_start();
         let public = self
@@ -30,59 +31,56 @@ impl WalletSession {
         }
         // The old public and private records can be at different heights after
         // a restart or when another account has already advanced the index.
-        let mut verified = BTreeMap::new();
+        let checked_tip = prechecked.is_some();
+        let mut verified = prechecked.unwrap_or_default();
         remember_header(&mut verified, known)?;
         remember_header(&mut verified, indexed)?;
-        for anchor in [private, stable, checkpoint.as_ref()].into_iter().flatten() {
-            if verified.get(&anchor.number) == Some(anchor) {
-                continue;
-            }
-            if anchor.number < deployment || !self.header_matches(anchor, known)? {
-                return Err("compact finalized checkpoint conflict".into());
-            }
-            remember_header(&mut verified, anchor)?;
+        // Check old and new checkpoints together before using them to
+        // skip stable history. The two readers must agree on every result.
+        let checkpoints = [private, stable, checkpoint.as_ref()].into_iter().flatten();
+        if checkpoints.clone().any(|b| b.number < deployment)
+            || !self.coverage_matches(
+                checkpoints,
+                None,
+                "compact finalized checkpoint conflict",
+                known,
+                &mut verified,
+            )?
+        {
+            return Err("compact finalized checkpoint conflict".into());
         }
-        let mut public_fork = false;
-        if let Some(history) = &public {
-            for range in &history.coverage {
-                if verified.get(&range.block.number) != Some(&range.block) {
-                    if !self.header_matches(&range.block, known)? {
-                        if stable.is_some_and(|a| range.block.number <= a.number) {
-                            return Err("public coverage conflicts with finalized history".into());
-                        }
-                        public_fork = true;
-                        break;
-                    }
-                    remember_header(&mut verified, &range.block)?;
-                }
-            }
-        }
+        let public_fork = if let Some(history) = &public {
+            !self.coverage_matches(
+                history.coverage.iter().map(|r| &r.block),
+                stable,
+                "public coverage conflicts with finalized history",
+                known,
+                &mut verified,
+            )?
+        } else {
+            false
+        };
         // A reset replaces discoveries, not the obligation to reconcile an
         // earlier external handoff. A new public store can reuse generation 1.
-        let mut wallet_fork = false;
         let ranges = account_coverage(&state, deployment);
-        for endpoint in ranges
+        let endpoints = ranges
             .iter()
             .map(|r| &r.block)
+            .chain(state.discovery_through.iter())
             .chain(state.observed_through.iter())
             .chain(
                 state
                     .compact_indexed_head
                     .iter()
                     .filter(|b| state.observed_through.is_some() && b.number <= known.number),
-            )
-        {
-            if verified.get(&endpoint.number) != Some(endpoint)
-                && !self.header_matches(endpoint, known)?
-            {
-                if private.is_some_and(|a| endpoint.number <= a.number) {
-                    return Err("wallet coverage conflicts with finalized history".into());
-                }
-                wallet_fork = true;
-            } else {
-                remember_header(&mut verified, endpoint)?;
-            }
-        }
+            );
+        let wallet_fork = !self.coverage_matches(
+            endpoints,
+            private.filter(|_| state.compact_history),
+            "wallet coverage conflicts with finalized history",
+            known,
+            &mut verified,
+        )?;
         // The authenticated goal survives a lagging index and eviction of
         // the public cache. Only the currently served index bounds requests.
         let mut target = indexed.clone();
@@ -100,7 +98,9 @@ impl WalletSession {
                 target = previous.clone();
             }
         }
-        self.invisi.chain.canonical(known)?;
+        if !checked_tip {
+            self.invisi.chain.canonical(known)?;
+        }
         let new_checkpoint = [stable, private, checkpoint.as_ref()]
             .into_iter()
             .flatten()
@@ -242,6 +242,7 @@ impl WalletSession {
         // All retained inputs have unknown consumption until the next live
         // inventory read. Keep their history, but disable reservation and spend.
         state.observed_through = None;
+        state.compact_inventory = None;
         state.preparation_snapshot = None;
         for credit in state.credits.values_mut() {
             credit.status = 0;

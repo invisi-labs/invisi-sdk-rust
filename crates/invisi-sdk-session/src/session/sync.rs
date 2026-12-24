@@ -1,6 +1,7 @@
 use super::*;
 mod branch;
 mod compact;
+mod inventory;
 use crate::{
     protocol::{self, InvisiCore as P},
     public_history::CancellationToken,
@@ -10,8 +11,11 @@ use crate::{
     },
     sdk::InventoryRead,
 };
+pub use compact::fast::CompactPageCache;
+pub(super) use compact::fast::Discovery;
 use compact::CompactChecks;
 pub use compact::COMPACT_HISTORY_PENDING;
+pub use inventory::CompactInventory;
 use std::{collections::BTreeSet, sync::Mutex};
 
 /// Indexed discovery chooses candidates; receipts and membership follow the configured chain reader.
@@ -42,6 +46,12 @@ pub trait SessionSource: Send + Sync {
     }
     /// Authenticate only the prefix selected by the local chain and caller.
     /// Adapters backed by ProtocolRpcClient should delegate to get_events_target.
+    fn discovery_status(&self) -> Result<Option<rpc::ProtocolStatus>> {
+        Ok(None)
+    }
+    fn discovery_page(&self, _range: &rpc::EventRange) -> Result<rpc::EventPage> {
+        Err("compact page unavailable".into())
+    }
     fn compact_target(&self, through: u64) -> Result<Option<CanonicalBlock>> {
         let head = self.indexed_head()?;
         if head.number <= through {
@@ -196,6 +206,14 @@ impl<T: RpcTransport, C: CanonicalHead + ChainReceipts + ChainTransactions> Sess
         self.chain
             .canonical_blocks(numbers)
             .map(|r| r.map_err(|e| e.to_string()))
+    }
+    fn discovery_status(&self) -> Result<Option<rpc::ProtocolStatus>> {
+        self.discovery_status(true)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    }
+    fn discovery_page(&self, range: &rpc::EventRange) -> Result<rpc::EventPage> {
+        self.get_events(range, None).map_err(|e| e.to_string())
     }
     fn compact_target(&self, through: u64) -> Result<Option<CanonicalBlock>> {
         self.get_events_target(through).map_err(|e| e.to_string())
@@ -456,6 +474,8 @@ pub struct PendingWalletRefresh {
     // Compact logs are transient indexed projections. Never use them as
     // settlement receipts, archive entries or evidence of transaction inclusion.
     compact: bool,
+    fenced_empty: bool,
+    inventory_mode: inventory::Mode,
     compact_indexed_head: Option<CanonicalBlock>,
     compact_checkpoint: Option<CanonicalBlock>,
 }
@@ -705,6 +725,8 @@ impl WalletSession {
             read_snapshot: None,
             inventory_only: false,
             compact: false,
+            fenced_empty: false,
+            inventory_mode: inventory::Mode::Full,
             compact_indexed_head: None,
             compact_checkpoint: None,
             anchor,
@@ -1027,12 +1049,17 @@ impl PendingWalletRefresh {
             unresolved.remove(key);
             decoded.push((candidate.clone(), value));
         }
+        // Empty compact pages never leave this call for decryption. Keep the
+        // final source and primary checks below, after all live inventory reads.
+        let empty_compact = self.compact && self.receipts.is_empty() && self.candidates.is_empty();
         if session.source.context() != session.scope.context
-            || !self.offline && session.source.block(self.anchor.number)? != self.anchor
+            || !self.offline
+                && !empty_compact
+                && session.source.block(self.anchor.number)? != self.anchor
         {
             return Err("canonical refresh anchor changed".into());
         }
-        if !self.offline {
+        if !self.offline && !empty_compact {
             session.invisi.chain.canonical(&self.anchor)?;
             let mut checked =
                 std::collections::BTreeMap::from([(self.anchor.number, &self.anchor)]);
@@ -1076,6 +1103,7 @@ impl PendingWalletRefresh {
             next.discovery_through = None;
             next.discovery_ranges.clear();
             next.compact_history = false;
+            next.compact_inventory = None;
             next.compact_verified_height = None;
             // Replace the progress boundary with the first committed page.
             // Native finality and an authenticated target outlive the discovery mode.
@@ -1214,6 +1242,7 @@ impl PendingWalletRefresh {
                 _ => return Err("decoded wallet result mismatch".into()),
             }
         }
+        let mut changes = inventory::Changes::default();
         // One nullifier can belong to both roles. Index keys rather than copying
         // secret-bearing records, and extend the index as successors are recovered.
         let mut credit_parents: BTreeMap<B256, Vec<String>> = BTreeMap::new();
@@ -1230,6 +1259,9 @@ impl PendingWalletRefresh {
             }
             let records =
                 protocol::decode_receipt_outputs_with_context(session.scope.context, receipt)?;
+            if self.inventory_mode == inventory::Mode::Incremental {
+                changes.record(&records, receipt.block.number);
+            }
             for (log_index, event) in records.events {
                 if let P::InvisiCoreEvents::CreditStateTransition(event) = event {
                     for (i, nullifier) in event.state.nullifiers.iter().enumerate() {
@@ -1321,39 +1353,9 @@ impl PendingWalletRefresh {
             {
                 return Err("primary observation predates wallet inventory".into());
             }
-            session.invisi.chain.canonical(&observation)?;
-            let local_reads = ScanReadSnapshot::new(observation.clone());
-            let reads = self.read_snapshot.as_deref().unwrap_or(&local_reads);
-            let mut requests = BTreeSet::new();
-            for note in next.notes.values() {
-                requests.insert(InventoryRead::Consumed(note.nullifier));
-            }
-            for credit in next.credits.values() {
-                requests.insert(InventoryRead::Consumed(credit.nullifier));
-                let n = &credit.delivery.note;
-                requests.insert(InventoryRead::GrantStatus(
-                    sdk::word_address(n.owner_wallet_identity)?,
-                    sdk::word_address(n.token_address)?,
-                    n.grant_id,
-                ));
-            }
-            let values = reads.inventory(session, &requests, self.cancellation.as_ref())?;
-            for note in next.notes.values_mut() {
-                note.spent = values[&InventoryRead::Consumed(note.nullifier)] != 0;
-            }
-            for credit in next.credits.values_mut() {
-                credit.consumed = values[&InventoryRead::Consumed(credit.nullifier)] != 0;
-                let n = &credit.delivery.note;
-                credit.status = values[&InventoryRead::GrantStatus(
-                    sdk::word_address(n.owner_wallet_identity)?,
-                    sdk::word_address(n.token_address)?,
-                    n.grant_id,
-                )];
-                if credit.status > 2 {
-                    return Err("invalid Credit status".into());
-                }
-                credit.revoked = credit.status == 2;
-            }
+            self.update_inventory(&mut next, &observation, changes, empty_compact)?;
+        } else {
+            next.compact_inventory = None;
         }
         let mut completions = self.completion.clone().unwrap_or_default();
         let mut completion_receipts = self
@@ -1362,7 +1364,7 @@ impl PendingWalletRefresh {
             .filter(|_| !self.compact)
             .map(|r| (r.transaction_hash, r.clone()))
             .collect::<BTreeMap<_, _>>();
-        if !self.offline {
+        if !self.offline && self.inventory_mode != inventory::Mode::Review {
             for operation in next
                 .operations
                 .values()
@@ -1486,6 +1488,9 @@ impl PendingWalletRefresh {
             next.recovery_boundary
                 .get_or_insert(self.options.from_block);
         }
+        if let (Some(index), Some(end)) = (&mut next.compact_inventory, &next.discovery_through) {
+            index.prune(end.number);
+        }
         if self.queue_credit_replay {
             if let Some(from) = fresh_credit_from {
                 let maximum = next
@@ -1522,20 +1527,10 @@ impl PendingWalletRefresh {
             )?;
         }
         if !self.offline {
-            session.invisi.chain.canonical(&observation)?;
-            session.invisi.chain.canonical(&self.anchor)?;
             if !self.compact {
+                session.invisi.chain.canonical(&observation)?;
+                session.invisi.chain.canonical(&self.anchor)?;
                 session.check_receipt_branch(&self.base, &observation, self.options.reset)?;
-            } else if !self.options.reset {
-                if let Some(previous) = &self.base.observed_through {
-                    // An imported/reconciled observation may lie beyond public
-                    // coverage. Recheck it after the read window, even when staging
-                    // validated it before a later fork. Exact end-fenced anchors
-                    // already carry the same canonical evidence.
-                    if previous != &observation && previous != &self.anchor {
-                        session.invisi.chain.canonical(previous)?;
-                    }
-                }
             }
             if session.invisi.chain.context() != session.scope.context {
                 return Err("refresh chain identity changed".into());
@@ -1552,14 +1547,43 @@ impl PendingWalletRefresh {
         }
         if self.compact {
             next.compact_indexed_head = self.compact_indexed_head.clone();
-            if let Some(checkpoint) = &self.compact_checkpoint {
-                session.invisi.chain.canonical(checkpoint)?;
-                next.compact_checkpoint = Some(checkpoint.clone());
-            }
-            if session.source.block(self.discovery_block.number)? != self.discovery_block {
+            // A completely empty increment performed its live batch after the
+            // download. Reuse it only if there were no further chain reads.
+            let fenced = self.fenced_empty
+                && empty_compact
+                && self.can_extend_inventory(&self.base, &observation);
+            if !fenced && session.source.block(self.discovery_block.number)? != self.discovery_block
+            {
                 return Err("compact endpoint changed before commit".into());
             }
-            session.invisi.chain.canonical(&self.discovery_block)?;
+            // Keep this final observation independent of planning and page reads.
+            // Deduplicate exact matches only, never conflicting hashes at one height.
+            let mut fences = vec![self.discovery_block.clone()];
+            for block in [
+                Some(&observation),
+                Some(&self.anchor),
+                self.compact_checkpoint.as_ref(),
+                self.base
+                    .observed_through
+                    .as_ref()
+                    .filter(|_| !self.options.reset),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if !fences.contains(block) {
+                    fences.push(block.clone());
+                }
+            }
+            if !fenced {
+                session.invisi.chain.canonical_batch(&fences)?;
+            }
+            if session.invisi.chain.context() != session.scope.context {
+                return Err("refresh chain identity changed".into());
+            }
+            if let Some(checkpoint) = &self.compact_checkpoint {
+                next.compact_checkpoint = Some(checkpoint.clone());
+            }
             if let (Some(history), Some(generation)) =
                 (&session.public_history, self.public_generation)
             {

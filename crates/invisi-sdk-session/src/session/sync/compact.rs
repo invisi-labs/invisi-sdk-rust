@@ -1,4 +1,5 @@
 //! Sparse discovery into the same authenticated wallet commit path as receipt scans.
+pub(super) mod fast;
 mod reorg;
 use super::*;
 use rpc::{EventBatch, EventDirection, EventRange, MAX_EVENT_BLOCKS};
@@ -97,6 +98,49 @@ impl WalletSession {
         decryptor: &dyn crate::delivery::DeliveryDecryptor,
         options: ScanOptions,
         cancel: &CancellationToken,
+        progress: impl FnMut(&RefreshResult) -> Result<()>,
+    ) -> Result<RefreshResult> {
+        self.scan_compact_with_behavior(
+            decryptor,
+            options,
+            RefreshBehavior::default(),
+            cancel,
+            progress,
+        )
+    }
+
+    /// Online clients may defer offline preparation without skipping discovery,
+    /// receipt authentication, spent observations or reorg reconciliation.
+    pub fn scan_compact_with_behavior(
+        &self,
+        decryptor: &dyn crate::delivery::DeliveryDecryptor,
+        options: ScanOptions,
+        behavior: RefreshBehavior,
+        cancel: &CancellationToken,
+        progress: impl FnMut(&RefreshResult) -> Result<()>,
+    ) -> Result<RefreshResult> {
+        self.scan_compact_inner(decryptor, options, Some(behavior), cancel, progress)
+    }
+
+    /// Background discovery only. Apply compact spends, check affected inputs
+    /// against the live chain, and periodically reconcile the full inventory.
+    /// Payment and explicit full refreshes must use their own live reads.
+    pub fn scan_compact_incremental(
+        &self,
+        decryptor: &dyn crate::delivery::DeliveryDecryptor,
+        options: ScanOptions,
+        cancel: &CancellationToken,
+        progress: impl FnMut(&RefreshResult) -> Result<()>,
+    ) -> Result<RefreshResult> {
+        self.scan_compact_inner(decryptor, options, None, cancel, progress)
+    }
+
+    fn scan_compact_inner(
+        &self,
+        decryptor: &dyn crate::delivery::DeliveryDecryptor,
+        options: ScanOptions,
+        full: Option<RefreshBehavior>,
+        cancel: &CancellationToken,
         mut progress: impl FnMut(&RefreshResult) -> Result<()>,
     ) -> Result<RefreshResult> {
         cancel.check()?;
@@ -114,7 +158,18 @@ impl WalletSession {
         if from < deployment || to < from || to > rpc::MAX_SAFE_INTEGER {
             return Err("invalid compact wallet range".into());
         }
-        let known = self.invisi.chain.canonical_snapshot()?;
+        if full.is_none() && !options.reset {
+            if let Some(result) =
+                self.try_increment(decryptor, &state, &options, cancel, &mut progress)?
+            {
+                return Ok(result);
+            }
+        }
+        let known = if full.is_none() {
+            self.invisi.chain.compact_snapshot()?
+        } else {
+            self.invisi.chain.canonical_snapshot()?
+        };
         let limit = to.min(known.number);
         if limit < deployment {
             return Err(COMPACT_HISTORY_PENDING.into());
@@ -130,9 +185,13 @@ impl WalletSession {
         {
             return Err("invalid compact history target".into());
         }
-        self.invisi.chain.canonical(&indexed)?;
+        // The primary reader already checked the full snapshot above. A lower
+        // index still needs an independent header. Reconciliation fences known.
+        if indexed != known {
+            self.invisi.chain.canonical(&indexed)?;
+        }
         let (state, checkpoint, indexed_head) =
-            self.reconcile_compact(state, &indexed, &known, checkpoint, options.reset)?;
+            self.reconcile_compact(state, &indexed, &known, checkpoint, options.reset, None)?;
         let generation = self.history_generation()?;
         if state.compact_history
             && !state.invalidated
@@ -155,9 +214,22 @@ impl WalletSession {
             account_coverage(&state, deployment)
         };
         let highest = ranges.last().map(|r| r.block.number);
-        let gaps = missing_ranges(&ranges, from, target);
+        let mut gaps = missing_ranges(&ranges, from, target);
+        // A bounded historical request can cover many disjoint holes in one
+        // public response. Never combine a forward tip with backward recovery.
+        let joined = gaps.len() > 1
+            && target - from < MAX_EVENT_BLOCKS
+            && highest.is_some_and(|n| target <= n);
+        if joined {
+            let end = gaps.last().unwrap().to_block;
+            gaps.truncate(1);
+            gaps[0].to_block = end;
+        }
         let mut scan = CompactScan {
+            fenced_empty: false,
+            full,
             session: self,
+            retained: if joined { &ranges } else { &[] },
             cancel,
             decryptor,
             generation,
@@ -262,7 +334,10 @@ enum CompactMode {
 }
 
 struct CompactScan<'a> {
+    fenced_empty: bool,
+    full: Option<RefreshBehavior>,
     session: &'a WalletSession,
+    retained: &'a [crate::public_history::CoverageRange],
     cancel: &'a CancellationToken,
     decryptor: &'a dyn crate::delivery::DeliveryDecryptor,
     generation: Option<u64>,
@@ -368,7 +443,24 @@ impl CompactScan<'_> {
     fn apply_batch(&mut self, batch: EventBatch, forward: bool, mode: CompactMode) -> Result<()> {
         let mut from = batch.from_block;
         let mut to = batch.block.number;
-        let mut blocks = batch.blocks.into_iter();
+        // Filter against the immutable, branch-checked account snapshot, not
+        // public cache coverage. A credit replay must still see every change.
+        let retained = if matches!(mode, CompactMode::Discover) {
+            self.retained
+        } else {
+            &[]
+        };
+        if !retained.is_empty() && missing_ranges(retained, from, to).is_empty() {
+            return Ok(());
+        }
+        let mut changes = batch.blocks;
+        if !retained.is_empty() {
+            changes.retain(|block| {
+                let i = retained.partition_point(|r| r.block.number < block.height);
+                retained.get(i).is_none_or(|r| block.height < r.from_block)
+            });
+        }
+        let mut blocks = changes.into_iter();
         loop {
             self.cancel.check()?;
             let mut chunk = blocks.by_ref().take(self.page_size).collect::<Vec<_>>();
@@ -391,7 +483,11 @@ impl CompactScan<'_> {
             {
                 return Err("invalid compact wallet anchor".into());
             }
-            self.session.invisi.chain.canonical(&anchor)?;
+            // No decryption can run on an empty page. Its endpoint was checked
+            // by EventScanner and is independently fenced at commit.
+            if !chunk.is_empty() {
+                self.session.invisi.chain.canonical(&anchor)?;
+            }
             if !forward {
                 chunk.reverse();
             }
@@ -465,6 +561,11 @@ impl CompactScan<'_> {
             return Err("public history changed during compact scan".into());
         }
         pending.compact = true;
+        pending.fenced_empty = self.fenced_empty;
+        pending.inventory_only = self.full.is_none_or(|b| b.inventory_only);
+        if self.full.is_none() {
+            pending.inventory_mode = inventory::Mode::Incremental;
+        }
         pending.compact_indexed_head = Some(self.indexed_head.clone());
         pending.compact_checkpoint = self.checkpoint.clone();
         pending.session.source = Arc::new(CompactReads(self.session.source.clone()));

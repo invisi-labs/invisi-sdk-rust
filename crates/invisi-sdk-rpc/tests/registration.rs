@@ -17,6 +17,7 @@ use std::sync::{
     Mutex,
 };
 struct Chain {
+    reads: Mutex<Vec<&'static str>>,
     deployment: ProtocolDeployment,
     head: Mutex<CanonicalBlock>,
     nonce: AtomicU64,
@@ -28,9 +29,11 @@ struct Chain {
 }
 impl CanonicalChain for Chain {
     fn chain_id(&self) -> Result<u64> {
+        self.reads.lock().unwrap().push("chain_id");
         Ok(97)
     }
     fn block(&self, _: u64) -> Result<CanonicalBlock> {
+        self.reads.lock().unwrap().push("block");
         let mut head = self.head.lock().unwrap().clone();
         if self.reorg.load(Ordering::SeqCst) {
             head.hash = B256::repeat_byte(9)
@@ -38,6 +41,7 @@ impl CanonicalChain for Chain {
         Ok(head)
     }
     fn code_at(&self, address: Address, _: Option<u64>) -> Result<Vec<u8>> {
+        self.reads.lock().unwrap().push("code_at");
         Ok(
             if address == self.deployment.registry.as_ref().unwrap().address
                 || self.contract.load(Ordering::SeqCst)
@@ -49,6 +53,7 @@ impl CanonicalChain for Chain {
         )
     }
     fn call(&self, _: Address, data: &[u8], _: u64) -> Result<Vec<u8>> {
+        self.reads.lock().unwrap().push("call");
         if data.starts_with(&[0x16, 0x26, 0xba, 0x7e]) && self.contract.load(Ordering::SeqCst) {
             let mut bytes = vec![0; 32];
             bytes[..4].copy_from_slice(&[0x16, 0x26, 0xba, 0x7e]);
@@ -64,6 +69,7 @@ impl CanonicalChain for Chain {
 }
 impl CanonicalHead for Chain {
     fn head(&self) -> Result<CanonicalBlock> {
+        self.reads.lock().unwrap().push("head");
         Ok(self.head.lock().unwrap().clone())
     }
 }
@@ -108,6 +114,7 @@ fn fixture() -> (Chain, String, SigningKey, ReceivingKeys) {
         broadcaster_registry: None,
     };
     let chain = Chain {
+        reads: Mutex::default(),
         deployment,
         head: Mutex::new(CanonicalBlock {
             number: 10,
@@ -354,4 +361,87 @@ fn contract_registration_signatures_require_erc1271_acceptance() {
     assert!(ready.export_transaction(&c).is_ok());
     c.contract.store(false, Ordering::SeqCst);
     assert!(ready.export_transaction(&c).is_err());
+}
+
+#[test]
+fn trusted_direct_preview_reads_only_head_and_nonce_then_rechecks_on_export() {
+    use invisi_sdk_rpc::rpc::{RpcTransport, TrustedProvider};
+    use serde_json::Value;
+    struct Reads(ProtocolDeployment, AtomicU64, u64);
+    impl RpcTransport for Reads {
+        fn send(&self, request: &Value) -> Result<Value> {
+            assert_eq!(request["method"], "invisi_readChainState");
+            let p = &request["params"][0];
+            let mut result = json!({"deployment":self.0,"apiVersion":"v1","protocolVersion":"1"});
+            match self.1.fetch_add(1, Ordering::Relaxed) {
+                0 => {
+                    assert_eq!(p["kind"], "header");
+                    assert_eq!(p["block"], "latest");
+                    let h = alloy_consensus::Header {
+                        number: 10,
+                        timestamp: 1000,
+                        ..Default::default()
+                    };
+                    result["header"] = json!(h);
+                    result["headerHash"] = json!(h.hash_slow());
+                }
+                1 => {
+                    assert_eq!(p["kind"], "call");
+                    assert_eq!(p["block"], "0xa");
+                    assert_eq!(
+                        p["address"],
+                        json!(self.0.registry.as_ref().unwrap().address)
+                    );
+                    result["data"] = json!(format!("0x{:064x}", self.2));
+                }
+                _ => panic!("unexpected registration preview read"),
+            }
+            Ok(json!({"jsonrpc":"2.0","id":request["id"],"result":result}))
+        }
+    }
+    let (c, address, _, _) = fixture();
+    let provider = |nonce| {
+        TrustedProvider::new(
+            Reads(c.deployment.clone(), AtomicU64::new(0), nonce),
+            c.deployment.clone(),
+        )
+        .unwrap()
+    };
+    let (ready, estimate) =
+        RegistrationOperation::preview_direct(&provider(0), c.deployment.clone(), &address)
+            .unwrap();
+    let snapshot = serde_json::to_string(&ready).unwrap();
+    let export = || RegistrationOperation::restore_and_export(&c, &c.deployment, &snapshot);
+    assert_eq!(export().unwrap().data, estimate.data);
+    assert_eq!(
+        *c.reads.lock().unwrap(),
+        ["head", "chain_id", "code_at", "call", "block"]
+    );
+    let mut other = c.deployment.clone();
+    other.chain_id = "1".into();
+    assert!(RegistrationOperation::restore_and_export(&c, &other, &snapshot).is_err());
+    assert!(RegistrationOperation::preview_direct(&provider(0), other, &address).is_err());
+    assert!(
+        RegistrationOperation::restore_and_export(&provider(0), &c.deployment, &snapshot).is_err()
+    );
+    c.reorg.store(true, Ordering::SeqCst);
+    assert!(export().is_err());
+    assert!(RegistrationOperation::preview_direct(&c, c.deployment.clone(), &address).is_err());
+    c.reorg.store(false, Ordering::SeqCst);
+    let restored = RegistrationOperation::restore(&c, &c.deployment, &snapshot).unwrap();
+    assert_eq!(restored.export_transaction(&c).unwrap().data, estimate.data);
+    assert_eq!(
+        RegistrationOperation::preview_direct(&c, c.deployment.clone(), &address)
+            .unwrap()
+            .1
+            .data,
+        estimate.data
+    );
+    c.nonce.store(1, Ordering::Relaxed);
+    assert!(export().is_err());
+    assert!(restored.export_transaction(&c).is_err());
+    assert!(
+        RegistrationOperation::preview_direct(&provider(1), c.deployment.clone(), &address)
+            .is_err()
+    );
 }

@@ -631,6 +631,9 @@ impl<T: RpcTransport> CanonicalHead for TrustedProvider<T> {
         Ok(Some((head, chain_id, code)))
     }
 
+    fn registration_preview_pin(&self) -> Option<&ProtocolDeployment> {
+        Some(&self.ethereum.rpc.transport.deployment)
+    }
     fn head(&self) -> Result<CanonicalBlock> {
         self.ethereum
             .block_by_tag(FinalityTag::Latest)?

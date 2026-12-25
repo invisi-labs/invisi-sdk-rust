@@ -120,6 +120,44 @@ impl RegistrationOperation {
         update: bool,
         deadline: Option<u64>,
     ) -> Result<Self> {
+        Self::read_registration(chain, deployment, receiving_address, update, deadline, true)
+    }
+
+    /// Unsigned first-registration simulation. Only a matching trusted provider
+    /// pin permits a lightweight read. Always export independently before signing.
+    pub fn preview_direct<C: CanonicalHead>(
+        chain: &C,
+        deployment: ProtocolDeployment,
+        receiving_address: &str,
+    ) -> Result<(Self, TransactionCall)> {
+        let independent = match chain.registration_preview_pin() {
+            None => true,
+            Some(pin) if pin == &deployment => false,
+            Some(_) => return Err(Error::Invalid("registration deployment pin mismatch")),
+        };
+        let mut operation = Self::read_registration(
+            chain,
+            deployment,
+            receiving_address,
+            false,
+            None,
+            independent,
+        )?;
+        // Direct registration uses the transaction sender, no detached signature.
+        operation.signature = Some(Vec::new());
+        operation.status = RegistrationStatus::Ready;
+        let call = operation.encoded()?;
+        Ok((operation, call))
+    }
+
+    fn read_registration<C: CanonicalHead>(
+        chain: &C,
+        deployment: ProtocolDeployment,
+        receiving_address: &str,
+        update: bool,
+        deadline: Option<u64>,
+        independent: bool,
+    ) -> Result<Self> {
         deployment.validate()?;
         let address = ReceivingAddress::parse(receiving_address)
             .map_err(|_| Error::Invalid("invalid receiving address"))?;
@@ -128,11 +166,16 @@ impl RegistrationOperation {
             .keys
             .ok_or(Error::Invalid("full receiving keys required"))?;
         let head = chain.head()?;
-        Self::validate_deployment(chain, &deployment, &head)?;
+        if independent {
+            Self::validate_deployment(chain, &deployment, &head)?;
+        }
         let registry = deployment
             .registry
             .as_ref()
             .ok_or(Error::Invalid("receiving registry deployment required"))?;
+        if head.number < registry.from_block {
+            return Err(Error::Invalid("registry before deployment"));
+        }
         let raw = chain.call(
             registry.address,
             &InvisiAddressRegistry::nonceOfCall {
@@ -157,7 +200,7 @@ impl RegistrationOperation {
         if deadline < head.timestamp {
             return Err(Error::Invalid("registration expired"));
         }
-        if chain.block(head.number)? != head {
+        if independent && chain.block(head.number)? != head {
             return Err(Error::Invalid("registry canonical block changed"));
         }
         Ok(Self {
@@ -357,11 +400,7 @@ impl RegistrationOperation {
         deployment: &ProtocolDeployment,
         snapshot: &str,
     ) -> Result<Self> {
-        let operation: Self = serde_json::from_str(snapshot)
-            .map_err(|_| Error::Invalid("invalid registration snapshot"))?;
-        if &operation.deployment != deployment {
-            return Err(Error::Invalid("registration snapshot deployment mismatch"));
-        }
+        let operation = Self::decode_snapshot(deployment, snapshot)?;
         let head = chain.head()?;
         Self::validate_deployment(chain, deployment, &head)?;
         if let Some(signature) = &operation.signature {
@@ -374,6 +413,28 @@ impl RegistrationOperation {
         }
         Ok(operation)
     }
+    fn decode_snapshot(deployment: &ProtocolDeployment, snapshot: &str) -> Result<Self> {
+        let operation: Self = serde_json::from_str(snapshot)
+            .map_err(|_| Error::Invalid("invalid registration snapshot"))?;
+        if &operation.deployment != deployment {
+            return Err(Error::Invalid("registration snapshot deployment mismatch"));
+        }
+        Ok(operation)
+    }
+
+    /// Validate the snapshot and the live transaction against one independent
+    /// head. export_transaction checks deployment, expiry, nonce, reorg and signature.
+    pub fn restore_and_export<C: CanonicalHead>(
+        chain: &C,
+        deployment: &ProtocolDeployment,
+        snapshot: &str,
+    ) -> Result<TransactionCall> {
+        if chain.registration_preview_pin().is_some() {
+            return Err(Error::Invalid("independent registration chain required"));
+        }
+        Self::decode_snapshot(deployment, snapshot)?.export_transaction(chain)
+    }
+
     fn encoded(&self) -> Result<TransactionCall> {
         let signature = self
             .signature

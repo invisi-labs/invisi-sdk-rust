@@ -1797,6 +1797,10 @@ pub trait CanonicalHead: CanonicalChain {
     ) -> Result<Option<DiscoveryHeaders>> {
         Ok(None)
     }
+    /// Only a trusted service pin can replace deployment reads during an unsigned preview.
+    fn registration_preview_pin(&self) -> Option<&ProtocolDeployment> {
+        None
+    }
     fn head(&self) -> Result<CanonicalBlock>;
     /// Optional live, numbered deployment check used only by background scans.
     fn compact_deployment(

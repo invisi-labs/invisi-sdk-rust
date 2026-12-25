@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.15
+
+- Batch trusted Protocol RPC synchronization, inventory reads and transaction previews while validating response identity, order and canonical deployment evidence.
+- Recover private spend history during compact synchronization, preserving unresolved intervals for retries and reconciling Note/Credit consumption across incremental scans and reorganization recovery. Keep fee previews read-only across public-history changes and withhold recovered payment amounts while relevant outputs remain unresolved.
+- Align all nine public crates, exact sibling dependencies, lockfile, current documentation and release tooling at 1.3.15. Private examples remain 0.1.0; protocol and C ABI versions, fee-lock/gas model identities and proving-resource pins are unchanged. Preserve the compatible Protocol `syn-solidity` 1.7.3 constraint for fresh consumers.
+
 ## 1.3.14
 
 - Scan compact events, track verified indexed coverage, and reconcile wallet history after cursor loss or chain forks while preserving pending claims and submission authority.

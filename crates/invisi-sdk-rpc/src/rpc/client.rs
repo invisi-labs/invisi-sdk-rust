@@ -20,9 +20,24 @@ pub trait CanonicalChain: Send + Sync {
     fn canonical_blocks(&self, _numbers: &[u64]) -> Option<Result<Vec<CanonicalBlock>>> {
         None
     }
+    /// Opt in to trusting compact log projections for discovery only. Headers
+    /// must be deployment-bound, ordered and complete. None keeps receipt audits.
+    fn compact_audit_headers(
+        &self,
+        _deployment: &ProtocolDeployment,
+        _numbers: &[u64],
+    ) -> Option<Result<Vec<CanonicalBlock>>> {
+        None
+    }
+
     /// Explicit trust in indexed discovery from this service. Independent readers
     /// default to full receipt discovery unless the caller requests a compact scan.
     fn trusts_compact_events(&self, _deployment: &ProtocolDeployment) -> bool {
+        false
+    }
+
+    /// Grouping paths reveals their association. Only opt in for trusted compact discovery.
+    fn batch_compact_memberships(&self, _deployment: &ProtocolDeployment) -> bool {
         false
     }
 
@@ -309,7 +324,7 @@ impl<T: RpcTransport, C: CanonicalChain> PublicHistoryDiscovery<'_, T, C> {
             return Err(Error::Invalid("public history discovery block mismatch"));
         }
         self.client
-            .public_memberships_at(inputs, block, self.indexed_head)
+            .public_memberships_at(inputs, block, self.indexed_head, false)
     }
 }
 
@@ -520,13 +535,41 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
         if inputs.len() > 256 {
             return Err(Error::Invalid("membership batch exceeds 256"));
         }
-        let head = self
-            .get_events_target(block.number)?
-            .ok_or(Error::Invalid("compact membership anchor unavailable"))?;
+        let batch = self.chain.batch_compact_memberships(&self.deployment);
+        let head = if batch
+            && !inputs.is_empty()
+            && self
+                .chain
+                .validates_deployment_on_block_read(&self.deployment)
+        {
+            // public_memberships_at authenticates both the bounded index
+            // and the observation immediately below. Each live header binds
+            // the full deployment, including the chain ID. Avoid two latest
+            // reads and a duplicate numbered header before that check.
+            if block.number > MAX_SAFE_INTEGER || block.number < self.deployment.protocol.from_block
+            {
+                return Err(Error::Invalid("invalid compact target"));
+            }
+            let indexed = self
+                .discovery_status(false)?
+                .indexed_head
+                .ok_or(Error::Invalid("compact membership anchor unavailable"))?;
+            if indexed.hash == B256::ZERO || block.hash == B256::ZERO {
+                return Err(Error::Invalid("invalid compact index hash"));
+            }
+            if indexed.number > block.number {
+                block.clone()
+            } else {
+                indexed
+            }
+        } else {
+            self.get_events_target(block.number)?
+                .ok_or(Error::Invalid("compact membership anchor unavailable"))?
+        };
         if head.number == block.number && head != *block {
             return Err(Error::Invalid("compact membership anchor mismatch"));
         }
-        self.public_memberships_at(inputs, block, Some(head))
+        self.public_memberships_at(inputs, block, Some(head), batch)
     }
 
     fn read_status_metadata(&self, include_finality: bool) -> Result<ProtocolStatus> {
@@ -611,7 +654,7 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
         inputs: &[MembershipInput],
         block: &CanonicalBlock,
     ) -> Result<Vec<Membership>> {
-        self.public_memberships_at(inputs, block, None)
+        self.public_memberships_at(inputs, block, None, false)
     }
 
     fn public_memberships_at(
@@ -619,6 +662,7 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
         inputs: &[MembershipInput],
         block: &CanonicalBlock,
         indexed_head: Option<CanonicalBlock>,
+        batch_paths: bool,
     ) -> Result<Vec<Membership>> {
         if inputs.is_empty() {
             return Ok(Vec::new());
@@ -658,113 +702,136 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
             self.observe_block(&mut anchors, head)?;
         }
         self.observe_block(&mut anchors, block)?;
-        let mut roots = MembershipRoots {
-            through: indexed_head
-                .as_ref()
-                .map_or(block.number, |h| h.number.min(block.number)),
-            by_tree: HashMap::new(),
-        };
-        let mut known = HashMap::new();
+        let through = indexed_head
+            .as_ref()
+            .map_or(block.number, |h| h.number.min(block.number));
+        let mut roots = HashMap::new();
         let mut proofs = Vec::with_capacity(inputs.len());
-        for input in inputs {
-            let mut bound = input.clone();
-            bound.root = constraints[&input.tree_id].1;
-            let proof = self.membership_in_batch(
-                &bound,
-                block,
-                constraints[&input.tree_id].0,
-                &mut roots,
-                &mut known,
-                &mut anchors,
-            )?;
-            constraints
-                .get_mut(&input.tree_id)
-                .expect("input constraint")
-                .1 = Some(proof.root);
-            proofs.push(proof);
+        let limit = if batch_paths {
+            transport::MAX_BATCH_CALLS
+        } else {
+            1
+        };
+        for chunk in inputs.chunks(limit) {
+            let mut calls = Vec::with_capacity(chunk.len());
+            for input in chunk {
+                let tree = input.tree_id;
+                // Pin one root covering the highest leaf across *all* chunks.
+                if let std::collections::hash_map::Entry::Vacant(entry) = roots.entry(tree) {
+                    let (highest, required) = constraints[&tree];
+                    entry.insert(self.membership_root(
+                        tree,
+                        highest,
+                        required,
+                        through,
+                        block,
+                        &mut anchors,
+                    )?);
+                }
+                calls.push((
+                    "invisi_getMembership",
+                    json!([tree, input.leaf_index, roots[&tree].root]),
+                ));
+            }
+            let rows = if calls.len() == 1 {
+                let (method, params) = calls.pop().unwrap();
+                vec![self.rpc.call(method, params)?]
+            } else {
+                self.rpc.batch(&calls)?
+            };
+            for (input, row) in chunk.iter().zip(rows) {
+                proofs.push(Self::verify_membership(
+                    input,
+                    block,
+                    &roots[&input.tree_id],
+                    &row,
+                )?);
+            }
         }
-        self.fence_observed(&anchors)?;
+        if batch_paths
+            && self
+                .chain
+                .validates_deployment_on_block_read(&self.deployment)
+        {
+            // Always re-read every anchor after verifying all paths. Never
+            // substitute stored headers for this live canonical fence.
+            let numbers = anchors.keys().copied().collect::<Vec<_>>();
+            if let Some(result) = self.chain.canonical_blocks(&numbers) {
+                if result?.iter().ne(anchors.values()) {
+                    return Err(Error::Invalid("canonical block mismatch"));
+                }
+            } else {
+                for b in anchors.values() {
+                    self.check_canonical_block(b)?;
+                }
+            }
+        } else {
+            self.fence_observed(&anchors)?;
+        }
         Ok(proofs)
     }
-    fn membership_in_batch(
+
+    fn membership_root(
         &self,
-        input: &MembershipInput,
-        block: &CanonicalBlock,
+        tree: u64,
         highest_leaf: u32,
-        roots_cache: &mut MembershipRoots,
-        known_cache: &mut HashMap<(u64, B256), bool>,
+        required: Option<B256>,
+        through: u64,
+        block: &CanonicalBlock,
         anchors: &mut BTreeMap<u64, CanonicalBlock>,
-    ) -> Result<Membership> {
-        if input.tree_id == 0
-            || input.tree_id > MAX_SAFE_INTEGER
-            || input.leaf_index >= 1 << TREE_DEPTH
-        {
-            return Err(Error::Invalid("invalid membership position"));
-        }
-        field(input.commitment)?;
-        if let Some(root) = input.root {
-            field(root)?;
-        }
-        if let std::collections::hash_map::Entry::Vacant(entry) =
-            roots_cache.by_tree.entry(input.tree_id)
-        {
-            let roots = self.rpc.call("invisi_getRoots", json!([input.tree_id]))?;
-            let mut roots = roots
-                .as_array()
-                .ok_or(Error::Invalid("root list required"))?
-                .iter()
-                .map(RootAnchor::parse)
-                .collect::<Result<Vec<_>>>()?;
-            roots.sort_by_key(|r| std::cmp::Reverse((r.block.number, r.leaf_count)));
-            entry.insert(roots);
-        }
-        let roots = &roots_cache.by_tree[&input.tree_id];
-        let mut selected = None;
-        for root in roots.iter().cloned() {
-            if root.tree_id != input.tree_id || root.leaf_count > 1 << TREE_DEPTH {
+    ) -> Result<RootAnchor> {
+        let roots = self.rpc.call("invisi_getRoots", json!([tree]))?;
+        let mut roots = roots
+            .as_array()
+            .ok_or(Error::Invalid("root list required"))?
+            .iter()
+            .map(RootAnchor::parse)
+            .collect::<Result<Vec<_>>>()?;
+        roots.sort_by_key(|r| std::cmp::Reverse((r.block.number, r.leaf_count)));
+        let mut checked = BTreeSet::new();
+        for root in roots {
+            if root.tree_id != tree || root.leaf_count > 1 << TREE_DEPTH {
                 return Err(Error::Invalid("invalid root metadata"));
             }
-            if root.block.number > roots_cache.through
+            if root.block.number > through
                 || root.block.number < self.deployment.protocol.from_block
                 || root.leaf_count <= highest_leaf
-                || input.root.is_some_and(|r| r != root.root)
+                || required.is_some_and(|r| r != root.root)
             {
                 continue;
             }
-            field(root.root)?;
             self.observe_block(anchors, &root.block)?;
-            let key = (input.tree_id, root.root);
-            let known = if let Some(value) = known_cache.get(&key) {
-                *value
-            } else {
-                let bytes = self.chain.call(
-                    self.deployment.protocol.address,
-                    &InvisiCore::rootHistoryCall {
-                        _0: U256::from(input.tree_id),
-                        _1: root.root,
-                    }
-                    .abi_encode(),
-                    block.number,
-                )?;
-                if bytes.len() != 32 {
-                    return Err(Error::Invalid("invalid canonical root response"));
+            if !checked.insert(root.root) {
+                continue;
+            }
+            let bytes = self.chain.call(
+                self.deployment.protocol.address,
+                &InvisiCore::rootHistoryCall {
+                    _0: U256::from(tree),
+                    _1: root.root,
                 }
-                let value = InvisiCore::rootHistoryCall::abi_decode_returns_validate(&bytes)
-                    .map_err(|_| Error::Invalid("invalid ABI return"))?;
-                known_cache.insert(key, value);
-                value
-            };
-            if known {
-                selected = Some(root);
-                break;
+                .abi_encode(),
+                block.number,
+            )?;
+            if bytes.len() != 32 {
+                return Err(Error::Invalid("invalid canonical root response"));
+            }
+            if InvisiCore::rootHistoryCall::abi_decode_returns_validate(&bytes)
+                .map_err(|_| Error::Invalid("invalid ABI return"))?
+            {
+                return Ok(root);
             }
         }
-        let root = selected.ok_or(Error::Invalid("no chain-known indexed root"))?;
-        let v = self.rpc.call(
-            "invisi_getMembership",
-            json!([input.tree_id, input.leaf_index, root.root]),
-        )?;
-        if RootAnchor::parse(&v["anchor"])? != root
+        Err(Error::Invalid("no chain-known indexed root"))
+    }
+
+    fn verify_membership(
+        input: &MembershipInput,
+        block: &CanonicalBlock,
+        root: &RootAnchor,
+        v: &Value,
+    ) -> Result<Membership> {
+        if RootAnchor::parse(&v["anchor"])? != *root
             || uint(&v["leafIndex"], 32)? != input.leaf_index as u64
             || hash(&v["commitment"])? != input.commitment
         {
@@ -801,10 +868,6 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
             block: block.clone(),
         })
     }
-}
-struct MembershipRoots {
-    through: u64,
-    by_tree: HashMap<u64, Vec<RootAnchor>>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RootAnchor {
@@ -1404,6 +1467,19 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
         }))
     }
     pub fn get_broadcasters(&self, query: &BroadcasterQuery) -> Result<BroadcasterPage> {
+        self.broadcaster_page(query, true)
+    }
+    /// Display-only registry hints. The payer must revalidate the binding
+    /// against the live registry before accepting a signed quote.
+    pub fn preview_broadcasters(&self, query: &BroadcasterQuery) -> Result<BroadcasterPage> {
+        if !self.chain.trusts_compact_events(&self.deployment) {
+            return Err(Error::Invalid(
+                "trusted provider required for registry hints",
+            ));
+        }
+        self.broadcaster_page(query, false)
+    }
+    fn broadcaster_page(&self, query: &BroadcasterQuery, verify: bool) -> Result<BroadcasterPage> {
         let registry = self
             .deployment
             .broadcaster_registry
@@ -1420,7 +1496,9 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
             if block.number < registry.from_block {
                 return Err(Error::Invalid("broadcaster anchor predates deployment"));
             }
-            self.canonical(block)?;
+            if verify {
+                self.canonical(block)?;
+            }
         }
         let mut params = json!({"limit":query.limit});
         if let Some(enabled) = query.enabled {
@@ -1439,7 +1517,9 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
         {
             return Err(Error::Invalid("broadcaster page anchor mismatch"));
         }
-        self.canonical(&page_block)?;
+        if verify {
+            self.canonical(&page_block)?;
+        }
         let rows = v["broadcasters"]
             .as_array()
             .ok_or(Error::Invalid("broadcaster list required"))?;
@@ -1481,7 +1561,9 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
             if block.number < registry.from_block || block.number > page_block.number {
                 return Err(Error::Invalid("broadcaster registration anchor mismatch"));
             }
-            self.canonical(&block)?;
+            if verify {
+                self.canonical(&block)?;
+            }
             broadcasters.push(RegisteredBroadcaster {
                 operator,
                 endpoint: endpoint.into(),
@@ -1503,7 +1585,9 @@ impl<T: RpcTransport, C: CanonicalChain> ProtocolRpcClient<T, C> {
                 Some(next)
             }
         };
-        self.canonical(&page_block)?;
+        if verify {
+            self.canonical(&page_block)?;
+        }
         Ok(BroadcasterPage {
             block: page_block,
             broadcasters,
@@ -1818,7 +1902,7 @@ pub trait ChainTransaction: CanonicalChain {
         signed_transaction: &[u8],
     ) -> Result<B256>;
 }
-fn quantity_u256(value: &Value) -> Result<U256> {
+pub(super) fn quantity_u256(value: &Value) -> Result<U256> {
     let text = value
         .as_str()
         .and_then(|v| v.strip_prefix("0x"))

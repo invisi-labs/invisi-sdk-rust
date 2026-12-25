@@ -85,6 +85,12 @@ pub trait WalletStore: Send + Sync {
     fn read_summary(&self, scope: &str) -> Result<WalletState> {
         self.snapshot(scope)
     }
+    /// (inventory revision, display revision). Stores without record-level
+    /// tracking conservatively invalidate on every wallet commit.
+    fn history_version(&self, scope: &str) -> Result<(u64, u64)> {
+        let revision = self.read_summary(scope)?.revision;
+        Ok((revision, revision))
+    }
     fn full_snapshot(&self, scope: &str) -> Result<WalletState> {
         self.snapshot(scope)
     }

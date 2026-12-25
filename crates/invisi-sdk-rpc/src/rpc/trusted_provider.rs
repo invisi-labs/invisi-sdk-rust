@@ -12,6 +12,13 @@ pub struct TrustedProvider<T: RpcTransport> {
     ethereum: EthereumChain<TrustedTransport<T>>,
     batch_calls: bool,
 }
+/// Transaction-wide gas, not an additional charge to each operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransactionGas {
+    pub payer: Address,
+    pub cost: alloy_primitives::U256,
+}
+
 impl<T: RpcTransport> TrustedProvider<T> {
     pub fn new(transport: T, deployment: ProtocolDeployment) -> Result<Self> {
         deployment.validate()?;
@@ -28,6 +35,131 @@ impl<T: RpcTransport> TrustedProvider<T> {
     pub fn with_batched_calls(mut self) -> Self {
         self.batch_calls = true;
         self
+    }
+    /// Resolve a mined transaction only when the user opens its details.
+    /// Bind both service assertions to the deployment and the scanned block.
+    pub fn transaction_gas(
+        &self,
+        hash: B256,
+        height: u64,
+        block_hash: B256,
+    ) -> Result<TransactionGas> {
+        use alloy_consensus::Transaction;
+        use invisi_sdk_protocol::interfaces::{address, hash as parse_hash};
+        use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
+        let transport = &self.ethereum.rpc.transport;
+        let request = |kind| json!({"kind":kind,"transactionHash":hash});
+        let (tx, receipt) = if self.batch_calls {
+            let rows = transport.rpc.batch(&[
+                ("invisi_readChainState", json!([request("transaction")])),
+                ("invisi_readChainState", json!([request("receipt")])),
+            ])?;
+            let [tx, receipt]: [Value; 2] = rows
+                .try_into()
+                .map_err(|_| Error::Invalid("missing gas facts"))?;
+            transport.validate_read(&tx)?;
+            transport.validate_read(&receipt)?;
+            (tx, receipt)
+        } else {
+            (
+                transport.read(request("transaction"))?,
+                transport.read(request("receipt"))?,
+            )
+        };
+        let r = &receipt["receipt"];
+        let signed: alloy_consensus::TxEnvelope = serde_json::from_value(tx["transaction"].clone())
+            .map_err(|_| Error::Invalid("invalid gas transaction"))?;
+        let used = super::client::quantity(&r["gasUsed"])?;
+        let price = super::client::quantity_u256(&r["effectiveGasPrice"])?;
+        if tx["pending"] != false
+            || parse_hash(&tx["transaction"]["hash"])? != hash
+            || alloy_primitives::keccak256(signed.encoded_2718()) != hash
+            || signed.chain_id() != Some(transport.deployment.chain_id()?)
+            || parse_hash(&r["transactionHash"])? != hash
+            || parse_hash(&r["blockHash"])? != block_hash
+            || super::client::quantity(&r["blockNumber"])? != height
+            || super::client::quantity(&r["status"])? != 1
+            || used == 0
+            || used > signed.gas_limit()
+            || price > alloy_primitives::U256::from(signed.max_fee_per_gas())
+        {
+            return Err(Error::Invalid("inconsistent transaction gas"));
+        }
+        let sig = signed.signature();
+        let bad = |_| Error::Invalid("invalid gas payer signature");
+        let signature = Signature::from_slice(&sig.as_bytes()[..64]).map_err(bad)?;
+        let key = VerifyingKey::recover_from_prehash(
+            signed.signature_hash().as_slice(),
+            &signature,
+            RecoveryId::new(sig.v(), false),
+        )
+        .map_err(bad)?;
+        let payer = Address::from_slice(
+            &alloy_primitives::keccak256(&key.to_encoded_point(false).as_bytes()[1..])[12..],
+        );
+        if payer != address(&tx["transactionFrom"])? {
+            return Err(Error::Invalid("gas payer mismatch"));
+        }
+        Ok(TransactionGas {
+            payer,
+            cost: price
+                .checked_mul(alloy_primitives::U256::from(used))
+                .ok_or(Error::Invalid("gas overflow"))?,
+        })
+    }
+
+    /// Ephemeral quote reads only. Pin every call and the runtime to one head,
+    /// then check that head again after all batches have completed.
+    pub fn preview_protocol_calls(
+        &self,
+        inputs: &[Vec<u8>],
+    ) -> Result<(CanonicalBlock, Vec<B256>)> {
+        if !self.batch_calls {
+            return Err(Error::Invalid("batched preview reads disabled"));
+        }
+        let transport = &self.ethereum.rpc.transport;
+        let protocol = &transport.deployment.protocol;
+        let head = self.head()?;
+        if head.number < protocol.from_block {
+            return Err(Error::Invalid("preview before deployment"));
+        }
+        let block = format!("0x{:x}", head.number);
+        let mut requests = vec![(
+            "invisi_readChainState",
+            json!([{
+                "kind":"code","address":protocol.address,"block":block
+            }]),
+        )];
+        requests.extend(inputs.iter().map(|data| ("invisi_readChainState", json!([{
+            "kind":"call","address":protocol.address,"block":block,"data":format!("0x{}",hex::encode(data))
+        }]))));
+        let mut results = Vec::with_capacity(inputs.len());
+        for (index, chunk) in requests.chunks(20).enumerate() {
+            let rows = if let [(_, params)] = chunk {
+                vec![transport.read(params[0].clone())?]
+            } else {
+                transport.rpc.batch(chunk)?
+            };
+            if rows.len() != chunk.len() {
+                return Err(Error::Invalid("preview response count mismatch"));
+            }
+            for (offset, row) in rows.iter().enumerate() {
+                transport.validate_read(row)?;
+                if index == 0 && offset == 0 {
+                    let code = bytes(&row["data"], 0, 32 << 20)?;
+                    if alloy_primitives::keccak256(code) != protocol.runtime_code_hash {
+                        return Err(Error::Invalid("preview runtime mismatch"));
+                    }
+                } else {
+                    let word = bytes(&row["data"], 32, 32)?;
+                    results.push(B256::from_slice(&word));
+                }
+            }
+        }
+        if self.block(head.number)? != head {
+            return Err(Error::Invalid("preview anchor changed"));
+        }
+        Ok((head, results))
     }
 }
 /// Authenticate the original full header in both historical and live reads.
@@ -222,8 +354,24 @@ impl<T: RpcTransport> RpcTransport for TrustedTransport<T> {
     }
 }
 impl<T: RpcTransport> CanonicalChain for TrustedProvider<T> {
+    fn compact_audit_headers(
+        &self,
+        deployment: &ProtocolDeployment,
+        numbers: &[u64],
+    ) -> Option<Result<Vec<CanonicalBlock>>> {
+        if self.trusts_compact_events(deployment) {
+            self.canonical_blocks(numbers)
+        } else {
+            None
+        }
+    }
+
     fn trusts_compact_events(&self, deployment: &ProtocolDeployment) -> bool {
         self.validates_deployment_on_block_read(deployment)
+    }
+
+    fn batch_compact_memberships(&self, deployment: &ProtocolDeployment) -> bool {
+        self.batch_calls && self.trusts_compact_events(deployment)
     }
 
     fn validates_deployment_on_block_read(&self, deployment: &ProtocolDeployment) -> bool {
@@ -380,6 +528,14 @@ impl<T: RpcTransport> CanonicalChain for TrustedProvider<T> {
             })),
         }
     }
+    fn compact_header(&self, number: u64) -> Result<(CanonicalBlock, u64)> {
+        // Every numbered header authenticates the full deployment, including
+        // the chain ID. A second latest header adds no identity evidence.
+        Ok((
+            self.block(number)?,
+            self.ethereum.rpc.transport.deployment.chain_id()?,
+        ))
+    }
     fn chain_id(&self) -> Result<u64> {
         self.ethereum.chain_id()
     }
@@ -400,6 +556,81 @@ impl<T: RpcTransport> CanonicalChain for TrustedProvider<T> {
     }
 }
 impl<T: RpcTransport> CanonicalHead for TrustedProvider<T> {
+    fn discovery_headers(
+        &self,
+        deployment: &ProtocolDeployment,
+        numbers: &[u64],
+        check_code: bool,
+    ) -> Result<Option<DiscoveryHeaders>> {
+        if !self.validates_deployment_on_block_read(deployment) {
+            return Err(Error::Invalid("compact deployment mismatch"));
+        }
+        if numbers.is_empty() || numbers.len() > 17 {
+            return Ok(None);
+        }
+        let transport = &self.ethereum.rpc.transport;
+        let mut requests = vec![(
+            "invisi_readChainState",
+            json!([{"kind":"header","block":"finalized"}]),
+        )];
+        for n in numbers {
+            requests.push((
+                "invisi_readChainState",
+                json!([{"kind":"header","block":format!("0x{n:x}")}]),
+            ));
+        }
+        if check_code {
+            let n = numbers.iter().max().unwrap();
+            requests.push(("invisi_readChainState", json!([{"kind":"code","address":deployment.protocol.address,"block":format!("0x{n:x}")}])));
+        }
+        let mut rows = transport.rpc.batch(&requests)?;
+        if check_code {
+            let row = rows
+                .pop()
+                .ok_or(Error::Invalid("missing deployment code"))?;
+            transport.validate_read(&row)?;
+            let code = invisi_sdk_protocol::interfaces::bytes(&row["data"], 0, 32 << 20)?;
+            if alloy_primitives::keccak256(code) != deployment.protocol.runtime_code_hash {
+                return Err(Error::Invalid("compact deployment mismatch"));
+            }
+        }
+        let parse = |row: &Value, tag: Value| -> Result<CanonicalBlock> {
+            let v = transport.validate_header(row, &tag)?;
+            Ok(CanonicalBlock {
+                number: super::client::quantity(&v["number"])?,
+                timestamp: super::client::quantity(&v["timestamp"])?,
+                hash: invisi_sdk_protocol::interfaces::hash(&v["hash"])?,
+                parent_hash: invisi_sdk_protocol::interfaces::hash(&v["parentHash"])?,
+            })
+        };
+        let finalized = Some(parse(&rows[0], json!("finalized"))?);
+        let blocks = numbers
+            .iter()
+            .zip(&rows[1..])
+            .map(|(n, row)| parse(row, json!(format!("0x{n:x}"))))
+            .collect::<Result<_>>()?;
+        Ok(Some(DiscoveryHeaders { blocks, finalized }))
+    }
+
+    fn compact_deployment(
+        &self,
+        address: Address,
+    ) -> Result<Option<(CanonicalBlock, u64, Vec<u8>)>> {
+        let deployment = &self.ethereum.rpc.transport.deployment;
+        if address != deployment.protocol.address {
+            return Err(Error::Invalid("compact deployment mismatch"));
+        }
+        let head = self.head()?;
+        let code = self.code_at(address, Some(head.number))?;
+        // The numbered read both fences the code and verifies the deployment.
+        // Keep submission's separate network validation unchanged.
+        let (after, chain_id) = self.compact_header(head.number)?;
+        if after != head {
+            return Err(Error::Invalid("compact deployment anchor changed"));
+        }
+        Ok(Some((head, chain_id, code)))
+    }
+
     fn head(&self) -> Result<CanonicalBlock> {
         self.ethereum
             .block_by_tag(FinalityTag::Latest)?

@@ -1,5 +1,5 @@
 //! Single complete pages on an unchanged branch. Fragment assembly, cursor
-//! recovery, reorgs and payments stay on the full reader.
+//! recovery, reorgs and payment submission stay on the full reader.
 use super::*;
 use crate::public_history::PublicHistoryScope;
 use std::{
@@ -84,7 +84,7 @@ impl WalletSession {
         let Some(d) = &self.discovery else {
             return Ok(None);
         };
-        let Some(status) = self.source.discovery_status()? else {
+        let Some(status) = self.sync_view().source.discovery_status()? else {
             return Ok(None);
         };
         let height = status.indexed_head.as_ref().map(|h| h.number);
@@ -104,13 +104,14 @@ impl WalletSession {
             return Ok(None);
         };
         let planned = d.recent.lock().unwrap().plan.take();
+        let tracking = state
+            .operations
+            .values()
+            .any(|op| !op.status.terminal() && op.transaction_hash.is_some());
         if state.credit_replay_from.is_some()
             || !state.compact_history
                 && (state.discovery_through.is_some() || !state.discovery_ranges.is_empty())
-            || state
-                .operations
-                .values()
-                .any(|op| !op.status.terminal() && op.transaction_hash.is_some())
+            || tracking && !self.source.trusts_compact_events()
         {
             return Ok(None);
         }
@@ -151,7 +152,8 @@ impl WalletSession {
             )
         };
         if gaps.is_empty() {
-            if recent
+            if !tracking
+                && recent
                 && !check_code
                 && state.discovery_through.as_ref() == Some(&head)
                 && state.compact_indexed_head.as_ref() == Some(&head)
@@ -181,6 +183,9 @@ impl WalletSession {
         let forward = ranges
             .last()
             .is_some_and(|last| gap.from_block > last.block.number);
+        if tracking && (!forward || gap.to_block != head.number) {
+            return Ok(None);
+        }
         let range = EventRange {
             from_block: gap.from_block,
             to_block: gap.to_block,
@@ -216,6 +221,22 @@ impl WalletSession {
                 return Ok(None);
             }
         }
+        // An outstanding payment needs a current deployment-checked observation
+        // even when the index lags. Only accelerate the single-page planner.
+        // The commit still reads all input states, verifies the receipt and
+        // exported calldata, and fences the live tip independently.
+        let observation = if tracking {
+            cancel.check()?;
+            let latest = self.invisi.chain.compact_snapshot()?;
+            if latest.number < head.number
+                || branch::remember_header(&mut expected, &latest).is_err()
+            {
+                return Ok(None);
+            }
+            latest
+        } else {
+            head.clone()
+        };
         let candidate = status
             .finality
             .and_then(|f| f.finalized.block)
@@ -246,7 +267,11 @@ impl WalletSession {
         }
         cancel.check()?;
         let numbers = numbers.into_iter().collect::<Vec<_>>();
-        let Some(live) = self.invisi.chain.discovery_headers(&numbers, check_code)? else {
+        let Some(live) = self
+            .invisi
+            .chain
+            .discovery_headers(&numbers, check_code && !tracking)?
+        else {
             return Ok(None);
         };
         if numbers.len() != live.blocks.len() {
@@ -305,7 +330,7 @@ impl WalletSession {
         let (current, checkpoint, indexed_head) = self.reconcile_compact(
             state.clone(),
             &head,
-            &head,
+            &observation,
             checkpoint,
             false,
             Some(verified),
@@ -318,7 +343,8 @@ impl WalletSession {
                 page,
             });
         }
-        let empty = blocks.is_empty()
+        let empty = !tracking
+            && blocks.is_empty()
             && current.revision <= state.revision.saturating_add(1)
             && current
                 .uncovered_outcomes
@@ -331,7 +357,7 @@ impl WalletSession {
             cancel,
             decryptor,
             generation: Some(public.generation),
-            reads: Arc::new(ScanReadSnapshot::new(head.clone())),
+            reads: Arc::new(ScanReadSnapshot::new(observation)),
             page_size: options.page_size as usize,
             reset: false,
             revision: current.revision,

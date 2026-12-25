@@ -108,6 +108,11 @@ fn trusted_reads_bind_header_number_hash_and_receipts() {
     let p = TrustedProvider::new(f.clone(), f.deployment.clone()).unwrap();
     assert_eq!(p.chain_id().unwrap(), 31337);
     assert_eq!(p.head().unwrap().number, 10);
+    assert_eq!(
+        p.compact_deployment(f.deployment.protocol.address).unwrap(),
+        Some((p.head().unwrap(), 31337, vec![0x12, 0x34]))
+    );
+    assert!(p.compact_deployment(Address::ZERO).is_err());
     assert_eq!(p.block(10).unwrap().hash, f.header().hash_slow());
     assert!(p.block(9).is_err());
     assert_eq!(
@@ -922,4 +927,130 @@ fn slot_header_canonical_fences_observe_fresh_live_fork_changes() {
             "invisi_readChainState"
         ]
     );
+}
+
+#[test]
+fn preview_batches_pin_runtime_and_recheck_the_head() {
+    use std::sync::{Arc, Mutex};
+    struct Preview(Facts, Arc<Mutex<Vec<usize>>>, &'static str);
+    impl RpcTransport for Preview {
+        fn send(&self, request: &Value) -> Result<Value> {
+            let rows = request
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_else(|| std::slice::from_ref(request));
+            self.1.lock().unwrap().push(rows.len());
+            let mut responses = Vec::new();
+            for q in rows {
+                let mut r = self.0.send(q)?;
+                let p = &q["params"][0];
+                if p["block"] != "latest" {
+                    assert_eq!(p["block"], "0xa");
+                }
+                match p["kind"].as_str().unwrap() {
+                    "call" if self.2 != "width" => {
+                        r["result"]["data"] = json!(B256::with_last_byte(1))
+                    }
+                    "code" if self.2 == "runtime" => r["result"]["data"] = json!("0x11"),
+                    "header" if self.2 == "fork" && p["block"] != "latest" => {
+                        let mut h = self.0.header();
+                        h.timestamp += 1;
+                        r["result"]["headerHash"] = json!(h.hash_slow());
+                        r["result"]["header"] = json!(h);
+                    }
+                    _ => {}
+                }
+                responses.push(r);
+            }
+            if request.is_array() {
+                responses.reverse();
+                if self.2 == "short" {
+                    responses.pop();
+                }
+                Ok(Value::Array(responses))
+            } else {
+                Ok(responses.remove(0))
+            }
+        }
+    }
+    for fault in ["", "width", "runtime", "fork", "short"] {
+        let mut f = facts("");
+        f.deployment.protocol.runtime_code_hash = alloy_primitives::keccak256([0x12, 0x34]);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let provider = TrustedProvider::new(Preview(f.clone(), calls.clone(), fault), f.deployment)
+            .unwrap()
+            .with_batched_calls();
+        let result = provider.preview_protocol_calls(&vec![vec![0; 4]; 20]);
+        if fault.is_empty() {
+            assert_eq!(result.unwrap().1, vec![B256::with_last_byte(1); 20]);
+            assert_eq!(*calls.lock().unwrap(), [1, 20, 1, 1]);
+        } else {
+            assert!(result.is_err(), "{fault}");
+        }
+    }
+}
+
+#[test]
+fn transaction_gas_is_pinned_to_the_scanned_receipt_and_signed_sender() {
+    use alloy_eips::eip2718::Encodable2718;
+    use k256::ecdsa::SigningKey;
+    struct GasRpc(Value, Address, &'static str);
+    impl RpcTransport for GasRpc {
+        fn send(&self, requests: &Value) -> Result<Value> {
+            let requests = requests.as_array().unwrap();
+            assert_eq!(requests.len(), 2);
+            let rows = requests.iter().rev().map(|r| {
+                assert_eq!(r["method"], "invisi_readChainState");
+                let mut out = json!({"apiVersion":"v1","protocolVersion":"1","deployment":facts("").deployment});
+                match r["params"][0]["kind"].as_str().unwrap() {
+                    "transaction" => {
+                        out["transaction"] = self.0.clone();
+                        out["pending"] = json!(self.2=="pending");
+                        out["transactionFrom"] = json!(if self.2=="payer" {Address::ZERO} else {self.1});
+                    },
+                    "receipt" => {
+                        out["receipt"] = json!({"blockNumber":"0xa","blockHash":facts("").header().hash_slow(),
+                            "transactionHash":self.0["hash"],"status":"0x1","gasUsed":"0x5208","effectiveGasPrice":"0x7"});
+                        if self.2=="failed" {out["receipt"]["status"]=json!("0x0");}
+                        if self.2=="price" {out["receipt"]["effectiveGasPrice"]=json!("0xb");}
+                    },
+                    _ => panic!(),
+                }
+                json!({"jsonrpc":"2.0","id":r["id"],"result":out})
+            }).collect();
+            Ok(Value::Array(rows))
+        }
+    }
+    let key = SigningKey::from_slice(&[7; 32]).unwrap();
+    let payer = Address::from_slice(
+        &alloy_primitives::keccak256(&key.verifying_key().to_encoded_point(false).as_bytes()[1..])
+            [12..],
+    );
+    let mut tx = signed_transaction();
+    let decode =
+        |v: &Value| serde_json::from_value::<alloy_consensus::TxEnvelope>(v.clone()).unwrap();
+    let (signature, id) = key
+        .sign_prehash_recoverable(decode(&tx).signature_hash().as_slice())
+        .unwrap();
+    let bytes = signature.to_bytes();
+    tx["r"] = json!(B256::from_slice(&bytes[..32]));
+    tx["s"] = json!(B256::from_slice(&bytes[32..]));
+    tx["yParity"] = json!(format!("0x{:x}", id.to_byte()));
+    let hash = alloy_primitives::keccak256(decode(&tx).encoded_2718());
+    tx["hash"] = json!(hash);
+    let provider = |bad| {
+        TrustedProvider::new(GasRpc(tx.clone(), payer, bad), facts("").deployment)
+            .unwrap()
+            .with_batched_calls()
+    };
+    let block = facts("").header().hash_slow();
+    let gas = provider("").transaction_gas(hash, 10, block).unwrap();
+    assert_eq!(gas.payer, payer);
+    assert_eq!(gas.cost, alloy_primitives::U256::from(21000 * 7));
+    for bad in ["payer", "pending", "failed", "price"] {
+        assert!(provider(bad).transaction_gas(hash, 10, block).is_err());
+    }
+    assert!(provider("").transaction_gas(hash, 11, block).is_err());
+    assert!(provider("").transaction_gas(hash, 10, B256::ZERO).is_err());
+    assert!(provider("").transaction_gas(B256::ZERO, 10, block).is_err());
 }

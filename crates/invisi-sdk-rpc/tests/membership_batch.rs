@@ -31,6 +31,7 @@ struct Counts {
     roots: AtomicUsize,
     known: AtomicUsize,
     paths: AtomicUsize,
+    batch_sizes: std::sync::Mutex<Vec<usize>>,
     headers: AtomicUsize,
     chain_ids: AtomicUsize,
     reorg: AtomicBool,
@@ -38,6 +39,9 @@ struct Counts {
 }
 struct Chain(Arc<Counts>);
 impl CanonicalChain for Chain {
+    fn batch_compact_memberships(&self, pins: &ProtocolDeployment) -> bool {
+        self.validates_deployment_on_block_read(pins)
+    }
     fn validates_deployment_on_block_read(&self, pins: &ProtocolDeployment) -> bool {
         self.0.trusted_deployment.load(Ordering::SeqCst) && *pins == deployment()
     }
@@ -94,6 +98,18 @@ fn anchor() -> Value {
 }
 impl RpcTransport for Transport {
     fn send(&self, q: &Value) -> Result<Value> {
+        if let Some(batch) = q.as_array() {
+            self.counts.batch_sizes.lock().unwrap().push(batch.len());
+            return batch
+                .iter()
+                .rev()
+                .map(|request| {
+                    assert_eq!(request["method"], "invisi_getMembership");
+                    self.send(request)
+                })
+                .collect::<Result<Vec<_>>>()
+                .map(Value::Array);
+        }
         let value = match q["method"].as_str().unwrap() {
             "invisi_getStatus" => {
                 self.counts.status.fetch_add(1, Ordering::SeqCst);
@@ -440,5 +456,76 @@ fn ethereum_bulk_headers_are_bounded_and_bind_every_returned_height() {
             );
         }
         assert_eq!(*sizes.lock().unwrap(), [20, 3]);
+    }
+}
+
+#[test]
+fn trusted_compact_paths_use_bounded_batches_only_for_discovery() {
+    for (len, expected) in [
+        (1, vec![]),
+        (20, vec![20]),
+        (21, vec![20]),
+        (256, [vec![20; 12], vec![16]].concat()),
+    ] {
+        let counts = Arc::new(Counts::default());
+        counts.trusted_deployment.store(true, Ordering::SeqCst);
+        let client = ProtocolRpcClient::new(
+            Transport {
+                counts: counts.clone(),
+                tamper: false,
+                reorg: false,
+                bad_status: false,
+            },
+            Chain(counts.clone()),
+            deployment(),
+        )
+        .unwrap();
+        let inputs = vec![input(); len];
+        assert_eq!(
+            client
+                .get_event_memberships(&inputs, &block())
+                .unwrap()
+                .len(),
+            len
+        );
+        assert_eq!(counts.paths.load(Ordering::SeqCst), len);
+        assert_eq!(counts.headers.load(Ordering::SeqCst), 2);
+        assert_eq!(counts.chain_ids.load(Ordering::SeqCst), 0);
+        assert_eq!(*counts.batch_sizes.lock().unwrap(), expected);
+        assert_eq!(counts.roots.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.known.load(Ordering::SeqCst), 1);
+        counts.batch_sizes.lock().unwrap().clear();
+        // Ordinary preparation on the same reader does not disclose grouped inputs.
+        client
+            .get_memberships(&[input(), input()], &block())
+            .unwrap();
+        counts.trusted_deployment.store(false, Ordering::SeqCst);
+        client
+            .get_event_memberships(&[input(), input()], &block())
+            .unwrap();
+        assert!(counts.batch_sizes.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn compact_path_batch_rejects_corrupt_siblings_and_a_changed_branch() {
+    for tamper in [true, false] {
+        let counts = Arc::new(Counts::default());
+        counts.trusted_deployment.store(true, Ordering::SeqCst);
+        let client = ProtocolRpcClient::new(
+            Transport {
+                counts: counts.clone(),
+                tamper,
+                reorg: !tamper,
+                bad_status: false,
+            },
+            Chain(counts.clone()),
+            deployment(),
+        )
+        .unwrap();
+        assert!(client
+            .get_event_memberships(&[input(), input()], &block())
+            .is_err());
+        assert_eq!(*counts.batch_sizes.lock().unwrap(), [2]);
     }
 }

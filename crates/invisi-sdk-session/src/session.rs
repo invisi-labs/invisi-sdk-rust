@@ -85,6 +85,8 @@ pub struct WalletState {
     /// never shared with another account or the public history cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compact_inventory: Option<CompactInventory>,
+    #[serde(default, skip_serializing_if = "SpendIndex::empty")]
+    pub spend_index: SpendIndex,
     #[serde(default)]
     pub preparation_snapshot: Option<RetainedPreparation>,
     pub format_version: u32,
@@ -144,6 +146,7 @@ impl Default for WalletState {
         Self {
             preparation_snapshot: None,
             compact_inventory: None,
+            spend_index: SpendIndex::default(),
             format_version: 2,
             scope: None,
             revision: 0,
@@ -187,6 +190,7 @@ pub(crate) fn credit_key(commitment: B256, role: CreditRole) -> String {
 }
 #[derive(Clone)]
 pub struct WalletSession {
+    trusted_sync: Option<Arc<sync::TrustedSync>>,
     discovery: Option<Arc<sync::Discovery>>,
     validated_snapshot: Arc<std::sync::Mutex<Option<[u8; 32]>>>,
     pub(crate) invisi: Invisi,
@@ -251,6 +255,7 @@ impl WalletSession {
             owner_address: wallet.owner_address(),
         };
         let mut session = Self {
+            trusted_sync: None,
             discovery: None,
             validated_snapshot: Arc::new(std::sync::Mutex::new(None)),
             invisi,
@@ -505,6 +510,12 @@ impl WalletSession {
             invalidated: state.invalidated,
         })
     }
+    /// Session-scoped history invalidation hint. Progress is reported separately.
+    /// Never use the display revision to authorize spending or commit a mutation.
+    pub fn history_version(&self) -> Result<(u64, u64)> {
+        self.fence_public_history()?;
+        self.store.history_version(&self.scope.key())
+    }
     pub fn history(&self, token: Option<Address>) -> Result<WalletHistory> {
         self.fence_public_history()?;
         let public_generation = self.history_generation()?;
@@ -560,8 +571,11 @@ impl WalletSession {
                 entry.id.clone(),
             )
         });
+        let (recovered_spends, missing_spends_from) = state.spend_index.project(&state, token)?;
         self.ensure_history_generation(public_generation, state.revision)?;
         Ok(WalletHistory {
+            recovered_spends,
+            missing_spends_from,
             scope: self.scope.clone(),
             revision: state.revision,
             checked_through: state.discovery_through,
@@ -651,6 +665,8 @@ pub struct OutgoingHistory {
 }
 #[derive(Clone, Debug)]
 pub struct WalletHistory {
+    pub recovered_spends: Vec<RecoveredSpend>,
+    pub missing_spends_from: Option<u64>,
     pub checked_through: Option<CanonicalBlock>,
     pub scope: WalletScope,
     pub revision: u64,

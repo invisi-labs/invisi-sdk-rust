@@ -81,6 +81,15 @@ impl WalletSession {
         decryptor: &dyn crate::delivery::DeliveryDecryptor,
         cancel: &CancellationToken,
     ) -> Result<bool> {
+        self.sync_view()
+            .review_compact_inventory_inner(decryptor, cancel)
+    }
+
+    fn review_compact_inventory_inner(
+        &self,
+        decryptor: &dyn crate::delivery::DeliveryDecryptor,
+        cancel: &CancellationToken,
+    ) -> Result<bool> {
         cancel.check()?;
         let state = self.snapshot()?;
         if !state.inventory_review_due() {

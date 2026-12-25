@@ -7029,3 +7029,79 @@ fn renewed_quote_still_rechecks_expiry_after_journal_write() {
 }
 
 mod compact;
+
+#[test]
+fn repeated_fee_previews_do_not_reserve_notes_or_create_payments() {
+    let h = synced();
+    let original = h.session.snapshot().unwrap();
+    let mut payment = transfer(&h);
+    payment.withdrawal = None;
+    payment.outputs =
+        vec![
+            sdk::NoteOutput::identity(context(), payment.token, U256::from(716), U256::from(30))
+                .unwrap(),
+        ];
+    payment.automatic_change = true;
+    for plan in [transfer(&h), payment.clone(), payment.clone()] {
+        let estimate = h.session.preview_transfer_fee(plan, false).unwrap();
+        assert!(estimate.proof_capacity.is_some());
+        assert!(!estimate.intent.data.is_empty());
+    }
+    let state = h.session.snapshot().unwrap();
+    assert_eq!(state.revision, original.revision);
+    assert!(state.operations.is_empty());
+    assert!(state
+        .notes
+        .values()
+        .all(|n| !n.spent && n.reserved_by.is_none()));
+    let op = h.session.prepare_transfer(payment.clone()).unwrap();
+    assert!(h.session.prepare_transfer(payment).is_err());
+    assert_eq!(h.session.snapshot().unwrap().operations.len(), 1);
+    op.abandon().unwrap();
+}
+
+#[test]
+fn record_history_version_survives_height_only_commits_but_invalidates_on_wallet_changes() {
+    let h = harness();
+    let records = Arc::new(MemoryAtomicRecords::default());
+    let connect = || {
+        WalletSession::connect(
+            Invisi::new(h.chain.clone()),
+            h.session.wallet.clone(),
+            Arc::new(RecordWalletStore::new(records.clone(), [49; 32]).unwrap()),
+            h.source.clone(),
+            "history-version",
+        )
+        .unwrap()
+    };
+    let session = connect();
+    session
+        .refresh(RefreshOptions::from_block(0))
+        .unwrap()
+        .decrypt(&AppDecryptor::default())
+        .unwrap();
+    let mut state = session.snapshot().unwrap();
+    assert!(!state.notes.is_empty());
+    let (revision, display) = session.history_version().unwrap();
+    state.discovery_through = Some(block(11));
+    state.observed_through = Some(block(11));
+    session.commit(state).unwrap();
+    assert_eq!(
+        connect().history_version().unwrap(),
+        (revision + 1, display)
+    );
+    let mut state = session.snapshot().unwrap();
+    state.notes.values_mut().next().unwrap().spent = true;
+    session.commit(state).unwrap();
+    assert_eq!(
+        session.history_version().unwrap(),
+        (revision + 2, revision + 2)
+    );
+    let mut state = session.snapshot().unwrap();
+    state.invalidated = true;
+    session.commit(state).unwrap();
+    assert_eq!(
+        connect().history_version().unwrap(),
+        (revision + 3, revision + 3)
+    );
+}

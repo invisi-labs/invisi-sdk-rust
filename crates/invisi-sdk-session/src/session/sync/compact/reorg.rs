@@ -196,6 +196,7 @@ impl WalletSession {
             .map_or(deployment, |b| b.number.saturating_add(1));
         self.restore_archive(&mut state, true)?;
         state.notes.retain(|_, n| n.block.number < from);
+        state.spend_index.rewind(from);
         state.credits.retain(|_, c| c.block.number < from);
         state
             .unresolved_deliveries

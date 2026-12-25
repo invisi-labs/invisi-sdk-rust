@@ -1,7 +1,6 @@
 use super::{Error, Result};
 use serde_json::{json, Value};
 use std::{
-    io::Read,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
@@ -11,7 +10,7 @@ pub trait RpcTransport: Send + Sync {
     fn send(&self, request: &Value) -> Result<Value>;
 }
 pub struct HttpTransport {
-    client: reqwest::blocking::Client,
+    client: reqwest::Client,
     endpoint: reqwest::Url,
     max_response_bytes: u64,
     headers: reqwest::header::HeaderMap,
@@ -39,9 +38,17 @@ impl HttpTransport {
         {
             return Err(Error::Invalid("invalid RPC URL"));
         }
-        let client = blocking_http_client()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
+        let client = reqwest::Client::builder();
+        #[cfg(target_os = "android")]
+        let client = client.tls_certs_only(
+            webpki_root_certs::TLS_SERVER_ROOT_CERTS
+                .iter()
+                .filter_map(|cert| reqwest::Certificate::from_der(cert.as_ref()).ok()),
+        );
+        let client = client
+            .connect_timeout(Duration::from_secs(3))
+            .read_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(60))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| Error::Transport(e.to_string()))?;
@@ -84,12 +91,39 @@ impl HttpTransport {
 }
 impl RpcTransport for HttpTransport {
     fn send(&self, request: &Value) -> Result<Value> {
-        let response = self
-            .client
-            .post(self.endpoint.clone())
-            .headers(self.headers.clone())
-            .json(request)
-            .send()
+        self.execute(self.client.post(self.endpoint.clone()).json(request))
+    }
+}
+impl HttpTransport {
+    // A shared executor keeps connections pooled across blocking wallet calls.
+    fn execute(&self, request: reqwest::RequestBuilder) -> Result<Value> {
+        static RUNTIME: std::sync::OnceLock<std::io::Result<tokio::runtime::Runtime>> =
+            std::sync::OnceLock::new();
+        let runtime = RUNTIME
+            .get_or_init(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+            })
+            .as_ref()
+            .map_err(|e| Error::Transport(e.to_string()))?;
+        let limit = self.max_response_bytes;
+        let request = request.headers(self.headers.clone());
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        runtime.spawn(async move {
+            let _ = tx.send(Self::download(request, limit).await);
+        });
+        let bytes = rx
+            .recv()
+            .map_err(|_| Error::Transport("RPC worker stopped".into()))??;
+        serde_json::from_slice(&bytes).map_err(Error::ResponseJson)
+    }
+
+    async fn download(request: reqwest::RequestBuilder, limit: u64) -> Result<Vec<u8>> {
+        let mut response = tokio::time::timeout(Duration::from_secs(10), request.send())
+            .await
+            .map_err(|_| Error::Transport("RPC timeout waiting for response headers".into()))?
             .map_err(|error| match (error.is_connect(), error.is_timeout()) {
                 (true, true) => Error::ConnectTimeout(error),
                 (_, true) => Error::ResponseHeadersTimeout(error),
@@ -106,27 +140,23 @@ impl RpcTransport for HttpTransport {
             });
         }
         let mut bytes = Vec::new();
-        response
-            .take(self.max_response_bytes + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|error| {
-                let timeout = error.kind() == std::io::ErrorKind::TimedOut
-                    || error
-                        .get_ref()
-                        .and_then(|cause| cause.downcast_ref::<reqwest::Error>())
-                        .is_some_and(reqwest::Error::is_timeout);
-                if timeout {
-                    Error::ResponseBodyTimeout(error)
-                } else {
-                    Error::ResponseBody(error)
-                }
-            })?;
-        if bytes.len() as u64 > self.max_response_bytes {
-            return Err(Error::Invalid("RPC response too large"));
+        while let Some(chunk) = response.chunk().await.map_err(|e| {
+            if e.is_timeout() {
+                Error::ResponseBodyTimeout(std::io::Error::new(std::io::ErrorKind::TimedOut, e))
+            } else {
+                Error::ResponseBody(std::io::Error::other(e))
+            }
+        })? {
+            if chunk.len() as u64 > limit.saturating_sub(bytes.len() as u64) {
+                return Err(Error::Invalid("RPC response too large"));
+            }
+            bytes.extend_from_slice(&chunk);
         }
-        serde_json::from_slice(&bytes).map_err(Error::ResponseJson)
+        Ok(bytes)
     }
 }
+pub(super) const MAX_BATCH_CALLS: usize = 20;
+
 pub struct JsonRpc<T> {
     pub transport: T,
     sequence: AtomicU64,
@@ -141,7 +171,7 @@ impl<T: RpcTransport> JsonRpc<T> {
     /// Send a bounded JSON-RPC batch and restore request order after validating every envelope.
     /// A partial, duplicate, unknown or errored response rejects the complete batch.
     pub fn batch(&self, requests: &[(&str, Value)]) -> Result<Vec<Value>> {
-        if requests.is_empty() || requests.len() > 20 {
+        if requests.is_empty() || requests.len() > MAX_BATCH_CALLS {
             return Err(Error::Invalid("JSON-RPC batch must contain 1..20 requests"));
         }
         let mut ids = Vec::with_capacity(requests.len());
@@ -238,32 +268,7 @@ impl HttpTransport {
         if !self.endpoint.path().trim_end_matches('/').ends_with("/v1") {
             return Err(Error::Invalid("chain discovery requires service /v1 URL"));
         }
-        let response = self
-            .client
-            .get(self.endpoint.clone())
-            .headers(self.headers.clone())
-            .send()
-            .map_err(|e| Error::Transport(e.to_string()))?;
-        if !response.status().is_success() {
-            return Err(Error::Http {
-                status: response.status().as_u16(),
-                retry_after: response
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_owned),
-            });
-        }
-        let mut bytes = Vec::new();
-        response
-            .take(self.max_response_bytes + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| Error::Transport(e.to_string()))?;
-        if bytes.len() as u64 > self.max_response_bytes {
-            return Err(Error::Invalid("RPC response too large"));
-        }
-        let value: Value =
-            serde_json::from_slice(&bytes).map_err(|e| Error::Transport(e.to_string()))?;
+        let value = self.execute(self.client.get(self.endpoint.clone()))?;
         if value["apiVersion"] != "v1" {
             return Err(Error::Invalid("unsupported service version"));
         }
@@ -306,7 +311,7 @@ mod transport_error_tests {
     use super::*;
     use std::{
         error::Error as _,
-        io::{self, BufRead, BufReader, Write},
+        io::{self, BufRead, BufReader, Read, Write},
         net::TcpListener,
         thread,
     };
@@ -371,7 +376,7 @@ mod transport_error_tests {
             thread::sleep(Duration::from_millis(750));
         });
         let mut transport = HttpTransport::new(&endpoint).unwrap();
-        transport.client = reqwest::blocking::Client::builder()
+        transport.client = reqwest::Client::builder()
             .no_proxy()
             .connect_timeout(connect)
             .timeout(total)
@@ -382,6 +387,27 @@ mod transport_error_tests {
             .unwrap_err();
         server.join().unwrap();
         error
+    }
+
+    #[test]
+    fn connected_download_can_exceed_the_connect_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_http_request(&mut stream).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[")
+                .unwrap();
+            thread::sleep(Duration::from_millis(3200));
+            stream.write_all(b"]").unwrap();
+        });
+        let rpc = HttpTransport::new(&endpoint).unwrap();
+        assert_eq!(
+            rpc.send(&json!({"method":"invisi_getEvents"})).unwrap(),
+            json!([])
+        );
+        server.join().unwrap();
     }
 
     #[test]

@@ -886,6 +886,59 @@ impl<C: CanonicalHead> RpcChainState<C> {
         Ok(U256::from_be_slice(&bytes))
     }
 }
+
+impl<T: crate::rpc::RpcTransport> RpcChainState<crate::rpc::TrustedProvider<T>> {
+    /// Build quote facts for the selected inputs only. Never persist these as a
+    /// wallet observation, advance sync coverage, or use them to submit a payment.
+    pub fn preview_note_facts(
+        &self,
+        roots: &[(u64, B256)],
+        spent: &[B256],
+    ) -> Result<PreparationSnapshot> {
+        let calls = roots
+            .iter()
+            .map(|(tree, root)| {
+                Self::call_data(
+                    "rootHistory(uint256,bytes32)",
+                    &[U256::from(*tree), U256::from_be_slice(root.as_slice())],
+                )
+            })
+            .chain(spent.iter().map(|n| {
+                Self::call_data(
+                    "isNullifierSpent(bytes32)",
+                    &[U256::from_be_slice(n.as_slice())],
+                )
+            }))
+            .collect::<Vec<_>>();
+        let (block, words) = self
+            .chain
+            .preview_protocol_calls(&calls)
+            .map_err(|e| e.to_string())?;
+        let mut snapshot = PreparationSnapshot::new(self.context(), block);
+        snapshot.deployment = Some(self.deployment.clone());
+        let mut values =
+            words.iter().map(
+                |word| match U256::from_be_slice(word.as_slice()).try_into() {
+                    Ok(0u8) => Ok(false),
+                    Ok(1u8) => Ok(true),
+                    _ => Err("noncanonical preview boolean"),
+                },
+            );
+        for &(tree, root) in roots {
+            snapshot
+                .roots
+                .push((tree, root, values.next().ok_or("missing preview root")??));
+        }
+        for &n in spent {
+            snapshot
+                .spent
+                .push((n, values.next().ok_or("missing preview nullifier")??));
+        }
+        snapshot.validate()?;
+        Ok(snapshot)
+    }
+}
+
 impl<C: CanonicalHead> ChainState for RpcChainState<C> {
     fn validate_submission_network(&self) -> Result<()> {
         if self.chain.chain_id().map_err(|e| e.to_string())? != self.context().chain_id {
@@ -3769,6 +3822,14 @@ impl PreparedTransaction {
             }]
         }
     }
+    /// Proof circuit size for previewing device requirements. Shields need no circuit.
+    pub fn proof_capacity(&self) -> Option<usize> {
+        match &self.plan {
+            Plan::Shield { .. } => None,
+            Plan::Transfer { capacity, .. } => Some(*capacity),
+        }
+    }
+
     /// Preview direct execution gas locally before signing or proving.
     pub fn estimate_gas(&self) -> Result<crate::gas::GasEstimate> {
         if self.target != "evm"

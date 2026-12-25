@@ -32,4 +32,5 @@ default = []
 sqlite = ["dep:rusqlite"]
 
 [dev-dependencies]
+alloy-consensus = { version = "=1.7.3", features = ["serde"] }
 k256 = { version = "0.13", features = ["ecdsa"] }

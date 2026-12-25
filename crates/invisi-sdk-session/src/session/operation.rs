@@ -7,6 +7,26 @@ use crate::{
 };
 use std::collections::BTreeSet;
 
+/// Read-only estimate. No operation, reservation or resumable signing state is created.
+pub struct FeePreview {
+    pub gas: invisi_sdk_protocol::gas::GasEstimate,
+    pub proof_capacity: Option<usize>,
+    pub intent: crate::protocol::TransactionCall,
+}
+
+impl FeePreview {
+    fn from_prepared(prepared: ManagedPrepared) -> sdk::PreparationResult<Self> {
+        let ManagedPrepared::Funds(funds) = prepared else {
+            return Err("expected funds preview".into());
+        };
+        Ok(Self {
+            gas: funds.estimate_gas()?,
+            proof_capacity: funds.proof_capacity(),
+            intent: funds.broadcaster_intent()?,
+        })
+    }
+}
+
 pub struct Operation {
     session: WalletSession,
     id: String,
@@ -1102,11 +1122,104 @@ impl WalletSession {
         self.prepare_transfer_internal(options, None)
             .map_err(|error| error.with_operation("prepare_transfer"))
     }
+    /// Prefer the pinned compact provider for a fee estimate only. Actual preparation
+    /// uses the original readers and independently selects and reserves inputs.
+    pub fn preview_transfer_fee(
+        &self,
+        options: TransferPreparation,
+        signature_funding: bool,
+    ) -> sdk::PreparationResult<FeePreview> {
+        let mut options = options;
+        self.select_transfer_inputs(&mut options)?;
+        let view = self.sync_view();
+        let nonce = signature_funding.then_some(sdk::SignatureFundingNonce::Current);
+        if let Some(trusted) = &self.trusted_sync {
+            let state = self.snapshot()?;
+            if state.invalidated {
+                return Err("wallet requires canonical resync".into());
+            }
+            let mut roots = BTreeSet::new();
+            let mut spent = BTreeSet::new();
+            let mut newest = 0;
+            for input in &mut options.inputs {
+                let id = sdk::field_word(input.note.commitment().map_err(|e| e.to_string())?);
+                let note = state.notes.get(&id).ok_or("unknown preview input")?;
+                if note.spent
+                    || note.reserved_by.is_some()
+                    || note.input.note != input.note
+                    || note.input.tree_id != input.tree_id
+                    || note.input.leaf_index != input.leaf_index
+                    || !spent.insert(note.nullifier)
+                {
+                    return Err("duplicate, unavailable or mismatched preview input".into());
+                }
+                // Use the locally validated opening and path. Query only the
+                // dynamic facts for these inputs, deduplicating shared roots.
+                *input = note.input.clone();
+                newest = newest.max(note.block.number);
+                roots.insert((input.tree_id, sdk::field_word(input.root)));
+            }
+            let roots = roots.into_iter().collect::<Vec<_>>();
+            let spent = spent.into_iter().collect::<Vec<_>>();
+            // A quote is an estimate of calldata cost only. Project the
+            // checked inventory at its own observation, never write these
+            // facts back or let a signing operation resume this preview.
+            let local = state.observed_through.as_ref().filter(|block| {
+                state.compact_history
+                    && state.compact_inventory.is_some()
+                    && !state.inventory_review_due()
+                    && block.hash != B256::ZERO
+                    && newest <= block.number
+            });
+            let facts = if let Some(block) = local {
+                let mut facts = sdk::PreparationSnapshot::new(self.scope.context, block.clone());
+                facts.deployment = view.invisi.chain.preparation_deployment();
+                facts
+                    .roots
+                    .extend(roots.iter().map(|&(tree, root)| (tree, root, true)));
+                facts.spent.extend(spent.iter().map(|&id| (id, false)));
+                facts
+            } else {
+                (trusted.preview)(&roots, &spent)?
+            };
+            if facts.spent.iter().any(|(_, v)| *v) {
+                return Err("spent preview input".into());
+            }
+            // Different paths in the same tree or an expired root require the
+            // normal membership refresh. Never fall back after a read failure.
+            if facts.roots.iter().all(|(_, _, valid)| *valid)
+                && !roots.windows(2).any(|w| w[0].0 == w[1].0)
+            {
+                let current = self.snapshot()?;
+                if current.invalidated
+                    || current.revision != state.revision
+                    || current.public_history_generation != state.public_history_generation
+                {
+                    return Err("wallet changed during fee preview".into());
+                }
+                let mut invisi = view.invisi.clone();
+                invisi.chain = Arc::new(facts);
+                let mut prepared = invisi.prepare_transfer(&self.wallet, options)?;
+                if let Some(n) = nonce {
+                    prepared = prepared.select_signature_funding(view.invisi.chain.as_ref(), n)?;
+                }
+                return FeePreview::from_prepared(ManagedPrepared::Funds(prepared));
+            }
+        }
+        FeePreview::from_prepared(view.build_transfer(options, nonce)?.0)
+    }
     fn prepare_transfer_internal(
         &self,
-        mut options: TransferPreparation,
+        options: TransferPreparation,
         nonce: Option<sdk::SignatureFundingNonce>,
     ) -> sdk::PreparationResult<Operation> {
+        let (prepared, snapshot) = self.build_transfer(options, nonce)?;
+        Ok(self.register_with_preparation(prepared, snapshot)?)
+    }
+    fn select_transfer_inputs(
+        &self,
+        options: &mut TransferPreparation,
+    ) -> sdk::PreparationResult<()> {
         if options.inputs.is_empty() {
             let state = self.snapshot()?;
             if state.invalidated {
@@ -1151,8 +1264,16 @@ impl WalletSession {
                 return Err("insufficient unreserved known Note balance".into());
             }
         }
+        Ok(())
+    }
+    fn build_transfer(
+        &self,
+        mut options: TransferPreparation,
+        nonce: Option<sdk::SignatureFundingNonce>,
+    ) -> sdk::PreparationResult<(ManagedPrepared, Option<RetainedPreparation>)> {
+        self.select_transfer_inputs(&mut options)?;
         self.prepare_note_paths(&mut options.inputs)?;
-        self.prepare_cached(|invisi| {
+        self.build_cached(|invisi| {
             let prepared = invisi.prepare_transfer(&self.wallet, options.clone())?;
             Ok(ManagedPrepared::Funds(match &nonce {
                 Some(n) => {
@@ -1182,12 +1303,31 @@ impl WalletSession {
         self.prepare_transfer_internal(options, Some(nonce))
             .map_err(|error| error.with_operation("prepare_transfer"))
     }
+    /// Prefer the pinned compact provider for a fee estimate only. Actual preparation
+    /// uses the original readers and independently selects and reserves inputs.
+    pub fn preview_shield_fee(
+        &self,
+        options: ShieldPreparation,
+        signature_funding: bool,
+    ) -> sdk::PreparationResult<FeePreview> {
+        let view = self.sync_view();
+        let nonce = signature_funding.then_some(sdk::SignatureFundingNonce::Current);
+        FeePreview::from_prepared(view.build_shield(options, nonce)?.0)
+    }
     fn prepare_shield_internal(
         &self,
         options: ShieldPreparation,
         nonce: Option<sdk::SignatureFundingNonce>,
     ) -> sdk::PreparationResult<Operation> {
-        self.prepare_cached(|invisi| {
+        let (prepared, snapshot) = self.build_shield(options, nonce)?;
+        Ok(self.register_with_preparation(prepared, snapshot)?)
+    }
+    fn build_shield(
+        &self,
+        options: ShieldPreparation,
+        nonce: Option<sdk::SignatureFundingNonce>,
+    ) -> sdk::PreparationResult<(ManagedPrepared, Option<RetainedPreparation>)> {
+        self.build_cached(|invisi| {
             let prepared = invisi.prepare_shield(&self.wallet, options.clone())?;
             Ok(ManagedPrepared::Funds(match &nonce {
                 Some(n) => {

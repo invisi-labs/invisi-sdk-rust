@@ -2,6 +2,9 @@ use super::*;
 mod branch;
 mod compact;
 mod inventory;
+mod spends;
+pub use spends::{RecoveredSpend, SpendAmounts, SpendIndex};
+mod trusted;
 use crate::{
     protocol::{self, InvisiCore as P},
     public_history::CancellationToken,
@@ -17,6 +20,7 @@ use compact::CompactChecks;
 pub use compact::COMPACT_HISTORY_PENDING;
 pub use inventory::CompactInventory;
 use std::{collections::BTreeSet, sync::Mutex};
+pub(super) use trusted::TrustedSync;
 
 /// Indexed discovery chooses candidates; receipts and membership follow the configured chain reader.
 /// With `TrustedProvider`, chain facts are trusted service assertions rather than independent reads.
@@ -74,6 +78,10 @@ pub trait SessionSource: Send + Sync {
         block: &CanonicalBlock,
     ) -> Result<Vec<Membership>> {
         self.memberships(inputs, block)
+    }
+    /// Opt-in deployment-bound discovery audit, separate from live payment reads.
+    fn compact_audit_headers(&self, _numbers: &[u64]) -> Option<Result<Vec<CanonicalBlock>>> {
+        None
     }
     /// Explicitly trusted sources can use compact discovery by default.
     fn trusts_compact_events(&self) -> bool {
@@ -231,6 +239,11 @@ impl<T: RpcTransport, C: CanonicalHead + ChainReceipts + ChainTransactions> Sess
     ) -> Result<Vec<Membership>> {
         self.get_event_memberships(inputs, block)
             .map_err(|e| e.to_string())
+    }
+    fn compact_audit_headers(&self, numbers: &[u64]) -> Option<Result<Vec<CanonicalBlock>>> {
+        self.chain
+            .compact_audit_headers(self.deployment(), numbers)
+            .map(|r| r.map_err(|e| e.to_string()))
     }
     fn trusts_compact_events(&self) -> bool {
         self.chain.trusts_compact_events(self.deployment())
@@ -918,7 +931,8 @@ impl PendingWalletRefresh {
         }
         let mut checks = self
             .compact
-            .then(|| CompactChecks::new(session, &self.receipts));
+            .then(|| CompactChecks::new(session, &self.receipts))
+            .transpose()?;
         let mut decoded = Vec::new();
         let mut unresolved = if self.options.reset {
             BTreeMap::new()
@@ -1097,6 +1111,7 @@ impl PendingWalletRefresh {
             session.restore_archive(&mut next, false)?;
             next.uncovered_outcomes = Some(Vec::new());
             next.notes.clear();
+            next.spend_index = SpendIndex::default();
             next.credits.clear();
             next.invalidated = false;
             next.observed_through = None;
@@ -1148,6 +1163,17 @@ impl PendingWalletRefresh {
         } else {
             &self.anchor
         };
+        // Only authenticated wallet matches share a root lookup. Paths remain
+        // local to this page and are recomputed by membership_for before use.
+        let batched;
+        let paths = if self.offline {
+            Some(&self.memberships)
+        } else if self.compact && decoded.len() > 1 {
+            batched = compact_paths(session, &decoded, membership_anchor)?;
+            Some(&batched)
+        } else {
+            None
+        };
         let mut fresh_roots = BTreeSet::new();
         let mut note_count = 0;
         let mut credit_count = 0;
@@ -1162,16 +1188,8 @@ impl PendingWalletRefresh {
                     {
                         return Err("decoded Note receipt context mismatch".into());
                     }
-                    let (root, path) = membership_for(
-                        session,
-                        &output.leaf,
-                        membership_anchor,
-                        if self.offline {
-                            Some(&self.memberships)
-                        } else {
-                            None
-                        },
-                    )?;
+                    let (root, path) =
+                        membership_for(session, &output.leaf, membership_anchor, paths)?;
                     fresh_roots.insert((output.leaf.tree_id, sdk::field_word(root)));
                     let nullifier = sdk::field_word(note.nullifier().map_err(|e| e.to_string())?);
                     let reserved_by = next
@@ -1226,11 +1244,7 @@ impl PendingWalletRefresh {
                         delivery,
                         role,
                         membership_anchor,
-                        if self.offline {
-                            Some(&self.memberships)
-                        } else {
-                            None
-                        },
+                        paths,
                     )?;
                     if let Some(credit) =
                         next.credits.get(&credit_key(output.leaf.commitment, role))
@@ -1252,6 +1266,16 @@ impl PendingWalletRefresh {
                 .or_default()
                 .push(key.clone());
         }
+        let owned_inputs = next
+            .notes
+            .values()
+            .map(|n| n.nullifier)
+            .collect::<BTreeSet<_>>();
+        let reverse_gap = self.options.from_block
+            > next.discovery_through.as_ref().map_or_else(
+                || session.source.deployment_start(),
+                |b| b.number.saturating_add(1),
+            );
         // A canonical draw can recover an owned successor using its authenticated predecessor shared key.
         for receipt in &self.receipts {
             if !receipt.success {
@@ -1259,6 +1283,16 @@ impl PendingWalletRefresh {
             }
             let records =
                 protocol::decode_receipt_outputs_with_context(session.scope.context, receipt)?;
+            if let Some(checks) = &mut checks {
+                if next.spend_index.record(
+                    receipt,
+                    &records,
+                    &owned_inputs,
+                    reverse_gap && session.source.trusts_compact_events(),
+                )? {
+                    checks.relevant(receipt.transaction_hash)?;
+                }
+            }
             if self.inventory_mode == inventory::Mode::Incremental {
                 changes.record(&records, receipt.block.number);
             }
@@ -1487,6 +1521,12 @@ impl PendingWalletRefresh {
                 .map(|r| r.block.clone());
             next.recovery_boundary
                 .get_or_insert(self.options.from_block);
+        }
+        if self.compact {
+            next.spend_index.finish(
+                &next.notes,
+                next.discovery_through.as_ref().map(|b| b.number),
+            );
         }
         if let (Some(index), Some(end)) = (&mut next.compact_inventory, &next.discovery_through) {
             index.prune(end.number);
@@ -1724,6 +1764,13 @@ impl WalletSession {
         &self,
         decryptor: &dyn crate::delivery::DeliveryDecryptor,
     ) -> Result<RefreshResult> {
+        self.sync_view().retry_unresolved_inner(decryptor)
+    }
+
+    fn retry_unresolved_inner(
+        &self,
+        decryptor: &dyn crate::delivery::DeliveryDecryptor,
+    ) -> Result<RefreshResult> {
         let base = self.snapshot()?;
         let anchor = self.source.indexed_head()?;
         let mut receipts = BTreeMap::new();
@@ -1801,7 +1848,8 @@ impl WalletSession {
         cancel: &crate::public_history::CancellationToken,
         progress: impl FnMut(&RefreshResult) -> Result<()>,
     ) -> Result<RefreshResult> {
-        if !options.offline && self.source.trusts_compact_events() {
+        if !options.offline && (self.trusted_sync.is_some() || self.source.trusts_compact_events())
+        {
             return self.scan_compact_with_progress(decryptor, options, cancel, progress);
         }
         self.scan_with_receipts(decryptor, options, cancel, progress)
@@ -2097,6 +2145,69 @@ impl WalletSession {
         }
         Ok(count)
     }
+}
+
+fn compact_paths(
+    session: &WalletSession,
+    decoded: &[(Candidate, Decoded)],
+    anchor: &CanonicalBlock,
+) -> Result<Vec<crate::public_history::CachedMembership>> {
+    let mut unique = BTreeSet::new();
+    let mut inputs = Vec::new();
+    for (candidate, _) in decoded {
+        let leaf = match candidate {
+            Candidate::Note(note) => &note.leaf,
+            Candidate::Credit(credit, _) => &credit.leaf,
+        };
+        if unique.insert((leaf.tree_id, leaf.leaf_index, leaf.commitment)) {
+            inputs.push(MembershipInput {
+                tree_id: leaf.tree_id,
+                leaf_index: leaf.leaf_index,
+                commitment: leaf.commitment,
+                root: None,
+            });
+        }
+    }
+    let mut paths = Vec::with_capacity(inputs.len());
+    let mut known = BTreeSet::new();
+    for chunk in inputs.chunks(256) {
+        let proofs = session.source.memberships(chunk, anchor)?;
+        if proofs.len() != chunk.len() {
+            return Err("incomplete compact membership batch".into());
+        }
+        for (input, proof) in chunk.iter().zip(proofs) {
+            if proof.block != *anchor
+                || proof.tree_id != input.tree_id
+                || proof.leaf_index != input.leaf_index
+                || proof.leaf != input.commitment
+            {
+                return Err("membership response binding mismatch".into());
+            }
+            if known.insert((proof.tree_id, proof.root))
+                && !session
+                    .invisi
+                    .chain
+                    .known_root(proof.tree_id, proof.root, anchor)?
+            {
+                return Err("membership proof or canonical root mismatch".into());
+            }
+            paths.push(crate::public_history::CachedMembership {
+                tree_id: input.tree_id,
+                leaf_index: input.leaf_index,
+                commitment: input.commitment,
+                block: anchor.clone(),
+                root: U256::from_be_slice(proof.root.as_slice()),
+                path: proof
+                    .path
+                    .iter()
+                    .map(|p| U256::from_be_slice(p.as_slice()))
+                    .collect::<Vec<_>>()
+                    .try_into()
+                    .map_err(|_| "membership depth mismatch")?,
+            });
+        }
+    }
+    Ok(paths)
 }
 
 fn membership_for(

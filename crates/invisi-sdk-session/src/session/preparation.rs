@@ -39,20 +39,28 @@ impl WalletSession {
         &self,
         work: impl Fn(&Invisi) -> sdk::PreparationResult<ManagedPrepared>,
     ) -> sdk::PreparationResult<Operation> {
+        let (prepared, snapshot) = self.build_cached(work)?;
+        Ok(self.register_with_preparation(prepared, snapshot)?)
+    }
+    pub(super) fn build_cached(
+        &self,
+        work: impl Fn(&Invisi) -> sdk::PreparationResult<ManagedPrepared>,
+    ) -> sdk::PreparationResult<(ManagedPrepared, Option<RetainedPreparation>)> {
         let state = self.snapshot()?;
+        if state.invalidated {
+            return Err("wallet requires canonical resync".into());
+        }
         if let Some(snapshot) = self.cached_preparation(&state)? {
             let mut invisi = self.invisi.clone();
             let facts = Arc::new(snapshot.facts.for_preparation());
             invisi.chain = facts.clone();
             match work(&invisi) {
-                Ok(prepared) => {
-                    return Ok(self.register_with_preparation(prepared, Some(snapshot.clone()))?)
-                }
+                Ok(prepared) => return Ok((prepared, Some(snapshot.clone()))),
                 Err(_) if facts.missing_read_observed() => {}
                 Err(e) => return Err(e),
             }
         }
-        Ok(self.register_with_preparation(work(&self.invisi)?, None)?)
+        Ok((work(&self.invisi)?, None))
     }
     /// Resolve only selected wallet paths when no retained preparation is usable.
     /// The detached subset is never committed and cannot preload unrelated inventory.

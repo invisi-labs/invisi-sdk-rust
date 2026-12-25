@@ -24,6 +24,8 @@ struct Pointer {
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     magic: String,
+    #[serde(default)]
+    history_revision: Option<u64>,
     state: WalletState,
     salt: [u8; 32],
     active: BTreeMap<String, Pointer>,
@@ -103,6 +105,10 @@ impl RecordWalletStore {
         key: &str,
         record: &EncryptedRecord,
     ) -> Result<T> {
+        serde_json::from_slice(&self.plaintext(key, record)?)
+            .map_err(|_| "invalid private record encoding".into())
+    }
+    fn plaintext(&self, key: &str, record: &EncryptedRecord) -> Result<Zeroizing<Vec<u8>>> {
         if record.revision == 0
             || record.data.len() < 29
             || record.data.len() > 64 << 20
@@ -112,7 +118,7 @@ impl RecordWalletStore {
         }
         let cipher =
             Aes256Gcm::new_from_slice(&*self.key).map_err(|_| "invalid store encryption key")?;
-        let plain = self.decoded.open(key, record, || {
+        self.decoded.open(key, record, || {
             Ok(Zeroizing::new(
                 cipher
                     .decrypt(
@@ -124,8 +130,7 @@ impl RecordWalletStore {
                     )
                     .map_err(|_| "wallet record authentication failed")?,
             ))
-        })?;
-        serde_json::from_slice(&plain).map_err(|_| "invalid private record encoding".into())
+        })
     }
     fn layout(&self, scope: &str) -> Result<Option<Manifest>> {
         let Some(record) = self.records.read(scope)? else {
@@ -313,6 +318,18 @@ impl WalletStore for RecordWalletStore {
             None => self.snapshot(scope),
         }
     }
+    fn history_version(&self, scope: &str) -> Result<(u64, u64)> {
+        match self.layout(scope)? {
+            Some(m) => Ok((
+                m.state.revision,
+                m.history_revision.unwrap_or(m.state.revision),
+            )),
+            None => {
+                let revision = self.snapshot(scope)?.revision;
+                Ok((revision, revision))
+            }
+        }
+    }
     fn full_snapshot(&self, scope: &str) -> Result<WalletState> {
         let mut state = self.snapshot(scope)?;
         let mut after = None;
@@ -491,6 +508,7 @@ impl WalletStore for RecordWalletStore {
                     let expected = m.state.revision;
                     let revision = expected.checked_add(1).ok_or("wallet revision overflow")?;
                     m.state.revision = revision;
+                    m.history_revision = Some(revision);
                     m.archive_count = m
                         .archive_count
                         .checked_sub(1)
@@ -600,18 +618,6 @@ impl RecordWalletStore {
         }
         for (id, record) in entries {
             let key = self.row_key(scope, &salt, &id);
-            if let Some(previous) = self.records.read(&key)? {
-                let row: Row = self.decode(&key, &previous)?;
-                if row.id != id {
-                    return Err("private record identity mismatch".into());
-                }
-                if let Some(seq) = row.archive {
-                    writes.insert(self.archive_key(scope, seq), None);
-                    archive_count = archive_count
-                        .checked_sub(1)
-                        .ok_or("archive count mismatch")?;
-                }
-            }
             let archived = if archive.contains(&id) {
                 sequence = sequence
                     .checked_add(1)
@@ -629,6 +635,39 @@ impl RecordWalletStore {
                 record,
                 archive: archived,
             };
+            if let Some(previous) = self.records.read(&key)? {
+                let plain = self.plaintext(&key, &previous)?;
+                // Reuse only an authenticated, byte-identical active row bound
+                // to this manifest. Archive transitions always update locators.
+                if let Some(pointer) = old.as_ref().and_then(|m| m.active.get(&id)) {
+                    if pointer.key != key
+                        || Sha256::digest(&previous.data).as_slice() != pointer.digest
+                    {
+                        return Err("wallet record digest mismatch".into());
+                    }
+                    if archived.is_none()
+                        && *plain
+                            == *Zeroizing::new(
+                                serde_json::to_vec(&row)
+                                    .map_err(|_| "wallet record encoding failed")?,
+                            )
+                    {
+                        active.insert(id, pointer.clone());
+                        continue;
+                    }
+                }
+                let row: Row = serde_json::from_slice(&plain)
+                    .map_err(|_| "invalid private record encoding")?;
+                if row.id != id {
+                    return Err("private record identity mismatch".into());
+                }
+                if let Some(seq) = row.archive {
+                    writes.insert(self.archive_key(scope, seq), None);
+                    archive_count = archive_count
+                        .checked_sub(1)
+                        .ok_or("archive count mismatch")?;
+                }
+            }
             let value = self.encode(&key, revision, &row)?;
             let pointer = Pointer {
                 key: key.clone(),
@@ -671,7 +710,34 @@ impl RecordWalletStore {
         next.notes.clear();
         next.credits.clear();
         next.operations.clear();
+        // Only a height-only advance on a continuous branch may retain
+        // the display revision. Closing gaps can make spend repair eligible.
+        let history_revision = old
+            .as_ref()
+            .filter(|m| {
+                let prev = &m.state;
+                rewind_from.is_none()
+                    && writes.is_empty()
+                    && m.unresolved.is_empty()
+                    && unresolved.is_empty()
+                    && prev.scope == next.scope
+                    && prev.invalidated == next.invalidated
+                    && prev.observed_through.is_some() == next.observed_through.is_some()
+                    && prev.compact_history == next.compact_history
+                    && prev.public_history_generation == next.public_history_generation
+                    && prev.discovery_reset_revision == next.discovery_reset_revision
+                    && prev.spend_index == next.spend_index
+                    && (prev.discovery_through == next.discovery_through
+                        || (prev.discovery_through.is_some()
+                            && prev.discovery_through == prev.observed_through
+                            && prev.discovery_ranges.len() <= 1
+                            && next.discovery_ranges.len() <= 1
+                            && prev.discovery_through.as_ref().map(|b| b.number)
+                                < next.discovery_through.as_ref().map(|b| b.number)))
+            })
+            .map_or(revision, |m| m.history_revision.unwrap_or(m.state.revision));
         let manifest = Manifest {
+            history_revision: Some(history_revision),
             magic: "invisi.wallet.records.v1".into(),
             state: next,
             salt,

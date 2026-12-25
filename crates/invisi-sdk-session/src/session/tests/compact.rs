@@ -40,11 +40,15 @@ impl rpc::CanonicalChain for Reader {
     }
 }
 struct Wrapped {
+    audit: Option<Audit>,
     source: Arc<Source>,
     client: rpc::ProtocolRpcClient<Transport, Reader>,
     trusted: bool,
 }
 impl SessionSource for Wrapped {
+    fn compact_audit_headers(&self, numbers: &[u64]) -> Option<Result<Vec<CanonicalBlock>>> {
+        self.audit.map(|read| read(numbers))
+    }
     fn discovery_status(&self) -> Result<Option<rpc::ProtocolStatus>> {
         Ok(Some(rpc::ProtocolStatus {
             indexed_head: Some(self.indexed_head()?),
@@ -121,6 +125,15 @@ fn core() -> Address {
     sdk::word_address(context().protocol_address).unwrap()
 }
 fn session(h: &Harness, trusted: bool, replies: Vec<(Value, Value)>) -> (WalletSession, Script) {
+    session_with_audit(h, trusted, replies, None)
+}
+type Audit = fn(&[u64]) -> Result<Vec<CanonicalBlock>>;
+fn session_with_audit(
+    h: &Harness,
+    trusted: bool,
+    replies: Vec<(Value, Value)>,
+    audit: Option<Audit>,
+) -> (WalletSession, Script) {
     let script = Arc::new(Mutex::new(replies.into()));
     let client = rpc::ProtocolRpcClient::new(
         Transport(script.clone()),
@@ -138,6 +151,7 @@ fn session(h: &Harness, trusted: bool, replies: Vec<(Value, Value)>) -> (WalletS
     )
     .unwrap();
     let source = Arc::new(Wrapped {
+        audit,
         source: h.source.clone(),
         client,
         trusted,
@@ -1501,6 +1515,9 @@ fn compact_old_note_at_lagging_index_keeps_distinct_proof_and_discovery_heights(
         fn trusts_compact_events(&self, _: &rpc::ProtocolDeployment) -> bool {
             true
         }
+        fn batch_compact_memberships(&self, _: &rpc::ProtocolDeployment) -> bool {
+            true
+        }
         fn chain_id(&self) -> rpc::Result<u64> {
             Ok(context().chain_id)
         }
@@ -1537,9 +1554,26 @@ fn compact_old_note_at_lagging_index_keeps_distinct_proof_and_discovery_heights(
         recent: Value,
         root: B256,
         leaves: [B256; 2],
+        batches: Arc<std::sync::atomic::AtomicUsize>,
     }
     impl rpc::RpcTransport for Behind {
         fn send(&self, q: &Value) -> rpc::Result<Value> {
+            if let Some(requests) = q.as_array() {
+                assert_eq!(requests.len(), 2);
+                let mut rows = requests
+                    .iter()
+                    .rev()
+                    .map(|q| {
+                        assert_eq!(q["method"], "invisi_getMembership");
+                        self.send(q)
+                    })
+                    .collect::<rpc::Result<Vec<_>>>()?;
+                // The first attempt loses one path. It must leave the page pending.
+                if self.batches.fetch_add(1, Ordering::SeqCst) == 0 {
+                    rows.pop();
+                }
+                return Ok(Value::Array(rows));
+            }
             let root = json!({"treeId":"1","root":self.root,"leafCount":2,"block":block(9)});
             let result = match q["method"].as_str().unwrap() {
                 "invisi_getStatus" => {
@@ -1600,6 +1634,7 @@ fn compact_old_note_at_lagging_index_keeps_distinct_proof_and_discovery_heights(
     let root =
         sdk::merkle_root(U256::from_be_slice(other.commitment.as_slice()), 1, &path).unwrap();
     h.chain.roots.lock().unwrap().insert(sdk::field_word(root));
+    let batches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let source = Arc::new(
         rpc::ProtocolRpcClient::new(
             Behind {
@@ -1608,6 +1643,7 @@ fn compact_old_note_at_lagging_index_keeps_distinct_proof_and_discovery_heights(
                 recent: project(&recent),
                 root: sdk::field_word(root),
                 leaves: [h.commitment, other.commitment],
+                batches: batches.clone(),
             },
             Local,
             pinned,
@@ -1649,6 +1685,33 @@ fn compact_old_note_at_lagging_index_keeps_distinct_proof_and_discovery_heights(
         assert!(state.notes.values().all(|n| n.input.root == root));
         assert_eq!(state.preparation_snapshot.unwrap().facts.block, block(10));
     }
+    let fresh = WalletSession::connect(
+        h.session.invisi.clone(),
+        h.session.wallet.clone(),
+        Arc::new(MemoryWalletStore::default()),
+        source,
+        "first-sync",
+    )
+    .unwrap();
+    let before = fresh.snapshot().unwrap();
+    let scan = || fresh.scan_compact(&AppDecryptor::default(), ScanOptions::default());
+    assert!(scan()
+        .unwrap_err()
+        .contains("batch response count mismatch"));
+    let failed = fresh.snapshot().unwrap();
+    assert_eq!(failed.revision, before.revision);
+    assert!(failed.notes.is_empty());
+    assert!(failed.discovery_through.is_none());
+    scan().unwrap();
+    assert_eq!(batches.load(Ordering::SeqCst), 2);
+    let state = fresh.snapshot().unwrap();
+    assert_eq!(state.discovery_through, Some(block(9)));
+    assert!(missing_ranges(&account_coverage(&state, 0), 0, 9).is_empty());
+    assert_eq!(state.notes.len(), 2);
+    let token = sdk::word_address(h.note.token_address).unwrap();
+    let total = h.note.amount + other.note.amount;
+    assert_eq!(fresh.balance(token).unwrap().known, total);
+    assert_eq!(fresh.balance(token).unwrap().available, Some(total));
 }
 
 fn replacement(h: &Harness, script: &Script, from: u64, to: u64, direction: &str) {
@@ -1943,3 +2006,487 @@ fn historical_coverage_without_an_index_observation_cannot_report_completion() {
 }
 
 mod incremental;
+
+#[test]
+fn compact_batch_failure_never_commits_private_coverage_or_notes() {
+    let cases: [(bool, Audit); 5] = [
+        (true, |n| Ok(n.iter().copied().map(block).collect())),
+        (false, |_| Ok(vec![])),
+        (false, |n| Ok(vec![block(n[0]), block(n[0])])),
+        (false, |n| {
+            let mut b = block(n[0]);
+            b.hash = B256::ZERO;
+            Ok(vec![b])
+        }),
+        (false, |_| Err("interrupted".into())),
+    ];
+    for (valid, audit) in cases {
+        for owned in [true, false] {
+            let h = harness();
+            let (s, _) = session_with_audit(&h, false, vec![first(&h)], Some(audit));
+            let before = s.snapshot().unwrap();
+            let result = s.scan_compact(
+                &AppDecryptor {
+                    nonrecipient: !owned,
+                    ..Default::default()
+                },
+                ScanOptions::default(),
+            );
+            assert_eq!(result.is_ok(), valid, "{result:?}");
+            let after = s.snapshot().unwrap();
+            assert_eq!(after.discovery_through.is_some(), valid);
+            assert_eq!(after.notes.len(), usize::from(valid && owned));
+            assert_eq!(h.source.receipt_reads.load(Ordering::SeqCst), 0);
+            if !valid {
+                assert_eq!(before.revision, after.revision);
+            }
+        }
+    }
+}
+
+#[test]
+fn compact_both_credit_roles_share_one_membership_and_keep_both_records() {
+    let (h, _, commitment) = synced_credit(true, false);
+    let (s, _) = session(&h, true, vec![first(&h)]);
+    let before = h.source.membership_reads.load(Ordering::SeqCst);
+    let result = s
+        .scan_compact_with_behavior(
+            &AppDecryptor::default(),
+            ScanOptions::default(),
+            RefreshBehavior {
+                inventory_only: true,
+            },
+            &CancellationToken::default(),
+            |_| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(result.credits, 2);
+    assert_eq!(h.source.membership_reads.load(Ordering::SeqCst) - before, 1);
+    let state = s.snapshot().unwrap();
+    for role in [CreditRole::Owner, CreditRole::Spender] {
+        assert!(state.credits.contains_key(&credit_key(commitment, role)));
+    }
+}
+
+#[test]
+fn trusted_sync_routes_both_readers_and_never_replaces_payment_chain() {
+    struct Protocol {
+        deployment: rpc::ProtocolDeployment,
+        fail: Arc<AtomicBool>,
+    }
+    impl rpc::RpcTransport for Protocol {
+        fn send(&self, q: &Value) -> rpc::Result<Value> {
+            if let Some(batch) = q.as_array() {
+                return batch
+                    .iter()
+                    .map(|r| self.send(r))
+                    .collect::<rpc::Result<Vec<_>>>()
+                    .map(Value::Array);
+            }
+            let header = alloy_consensus::Header {
+                number: 10,
+                timestamp: block(10).timestamp,
+                parent_hash: block(9).hash,
+                ..Default::default()
+            };
+            let hash = header.hash_slow();
+            let mut result =
+                json!({"deployment":self.deployment,"apiVersion":"v1","protocolVersion":"1"});
+            match q["method"].as_str().unwrap() {
+                "invisi_getStatus" => {
+                    result["indexedHead"] = json!(CanonicalBlock { hash, ..block(10) })
+                }
+                "invisi_getEvents" => {
+                    assert_eq!(q["params"][0]["blockHash"], json!(hash));
+                    result = page(0, 10, "backward", vec![]);
+                    result["covered"]["endHash"] = json!(hash);
+                }
+                "invisi_readChainState" => {
+                    if self.fail.load(Ordering::SeqCst) {
+                        return Err(rpc::Error::Invalid("trusted unavailable"));
+                    }
+                    match q["params"][0]["kind"].as_str().unwrap() {
+                        "header" => {
+                            result["header"] = json!(header);
+                            result["headerHash"] = json!(hash);
+                        }
+                        "code" => result["data"] = json!("0x1234"),
+                        _ => panic!("unexpected state read {q}"),
+                    }
+                }
+                _ => panic!("unexpected request {q}"),
+            }
+            Ok(json!({"jsonrpc":"2.0","id":q["id"],"result":result}))
+        }
+    }
+    let h = harness();
+    let deployment = rpc::ProtocolDeployment {
+        chain_id: context().chain_id.to_string(),
+        protocol: rpc::ContractDeployment {
+            address: core(),
+            runtime_code_hash: alloy_primitives::keccak256([0x12, 0x34]),
+            from_block: 0,
+        },
+        registry: None,
+        broadcaster_registry: None,
+    };
+    let reject = || Transport(Arc::new(Mutex::new(VecDeque::new())));
+    let source = Arc::new(
+        rpc::ProtocolRpcClient::new(
+            reject(),
+            rpc::TrustedProvider::new(reject(), deployment.clone()).unwrap(),
+            deployment.clone(),
+        )
+        .unwrap(),
+    );
+    let s = WalletSession::connect(
+        h.session.invisi.clone(),
+        h.session.wallet.clone(),
+        h.store.clone(),
+        source,
+        "trust-test",
+    )
+    .unwrap();
+    let mut wrong = deployment.clone();
+    wrong.protocol.from_block = 1;
+    assert!(s
+        .clone()
+        .with_trusted_compact_sync(reject(), wrong)
+        .is_err());
+    let fail = Arc::new(AtomicBool::new(true));
+    let s = s
+        .with_trusted_compact_sync(
+            Protocol {
+                deployment: deployment.clone(),
+                fail: fail.clone(),
+            },
+            deployment,
+        )
+        .unwrap()
+        .with_compact_cache(Arc::new(CompactPageCache::default()));
+    h.chain.offline.store(true, Ordering::SeqCst);
+    let before = s.snapshot().unwrap().revision;
+    let mut funding = sdk::empty_funding();
+    funding.payer = s.wallet.owner_address();
+    funding.amount = h.note.amount;
+    let shield = sdk::ShieldPreparation {
+        token: sdk::word_address(h.note.token_address).unwrap(),
+        outputs: vec![
+            sdk::NoteOutput::from_note(h.note.clone(), Some(s.wallet.receiving_keys())).unwrap(),
+        ],
+        funding,
+        fee: sdk::Fee::default(),
+        deadline: 2_000_000_100,
+    };
+    assert!(s
+        .preview_shield_fee(shield.clone(), false)
+        .err()
+        .unwrap()
+        .message
+        .contains("trusted unavailable"));
+    fail.store(false, Ordering::SeqCst);
+    let estimate = s.preview_shield_fee(shield.clone(), false).unwrap();
+    assert!(estimate.proof_capacity.is_none());
+    assert!(!estimate.intent.data.is_empty());
+    assert_eq!(s.snapshot().unwrap().revision, before);
+    assert!(s
+        .prepare_shield(shield)
+        .unwrap_err()
+        .message
+        .contains("offline"));
+    fail.store(true, Ordering::SeqCst);
+    let scan = || {
+        s.scan_compact_incremental(
+            &AppDecryptor::default(),
+            ScanOptions::default(),
+            &CancellationToken::default(),
+            |_| Ok(()),
+        )
+    };
+    assert_eq!(s.plan_compact_height().unwrap(), Some(10));
+    assert!(scan().unwrap_err().contains("trusted unavailable"));
+    assert_eq!(s.snapshot().unwrap().revision, before);
+    fail.store(false, Ordering::SeqCst);
+    scan().unwrap();
+    assert_eq!(s.snapshot().unwrap().discovery_through.unwrap().number, 10);
+    assert!(s.invisi.chain.snapshot().is_err());
+    h.chain.offline.store(false, Ordering::SeqCst);
+    assert_eq!(
+        s.invisi.chain.snapshot().unwrap(),
+        h.chain.snapshot().unwrap()
+    );
+}
+
+#[test]
+fn trusted_compact_preview_is_local_and_never_authorizes_a_payment() {
+    let h = harness();
+    let (s, script) = session(&h, true, vec![first(&h)]);
+    s.scan_compact_incremental(
+        &AppDecryptor::default(),
+        ScanOptions::default(),
+        &CancellationToken::default(),
+        |_| Ok(()),
+    )
+    .unwrap();
+    let before = s.snapshot().unwrap();
+    assert!(before.compact_inventory.is_some());
+    assert!(before.preparation_snapshot.is_none());
+    let deployment = rpc::ProtocolDeployment {
+        chain_id: context().chain_id.to_string(),
+        protocol: rpc::ContractDeployment {
+            address: core(),
+            runtime_code_hash: B256::with_last_byte(5),
+            from_block: 0,
+        },
+        registry: None,
+        broadcaster_registry: None,
+    };
+    // An empty transport panics on every network request.
+    let s = s
+        .with_trusted_compact_sync(Transport(script.clone()), deployment)
+        .unwrap();
+    let mut plan = transfer(&h);
+    let input = before.notes[&h.commitment].input.clone();
+    for _ in 0..2 {
+        assert!(!s
+            .preview_transfer_fee(plan.clone(), false)
+            .unwrap()
+            .intent
+            .data
+            .is_empty());
+        plan.inputs = vec![input.clone()];
+    }
+    let after = s.snapshot().unwrap();
+    assert_eq!(before.revision, after.revision);
+    assert_eq!(before.observed_through, after.observed_through);
+    assert!(after.operations.is_empty());
+    assert!(after.notes[&h.commitment].reserved_by.is_none());
+    let mut duplicate = plan.clone();
+    duplicate.inputs.push(input);
+    assert!(s.preview_transfer_fee(duplicate, false).is_err());
+    h.chain
+        .spent
+        .lock()
+        .unwrap()
+        .insert(before.notes[&h.commitment].nullifier);
+    assert!(s.prepare_transfer(plan).is_err());
+    assert!(s.snapshot().unwrap().operations.is_empty());
+}
+
+#[test]
+fn compact_spend_history_recovers_change_after_reinstall_reverse_pages_and_upgrade() {
+    let h = harness();
+    h.chain.height.store(11, Ordering::SeqCst);
+    h.source.indexed_height.store(11, Ordering::SeqCst);
+    let nf = sdk::field_word(h.note.nullifier().unwrap());
+    h.chain.spent.lock().unwrap().insert(nf);
+    let token = sdk::word_address(h.note.token_address).unwrap();
+    let mut change = h.note.clone();
+    change.amount = U256::from(57);
+    change.nonce = U256::from(456);
+    let id = sdk::field_word(change.commitment().unwrap());
+    let path = [U256::ZERO; 16];
+    let word = U256::from_be_slice(id.as_slice());
+    let root = sdk::merkle_root(word, 1, &path).unwrap();
+    h.chain.roots.lock().unwrap().insert(sdk::field_word(root));
+    h.source
+        .proofs
+        .lock()
+        .unwrap()
+        .insert(id, (1, 1, path, root));
+    let keys = h.session.wallet.receiving_keys();
+    let delivery = abi::Delivery {
+        ciphertext: crate::delivery::encrypt_note(
+            &keys.viewing_public_key,
+            &change,
+            &crate::delivery::DeliveryContext {
+                context: context(),
+                token_address: change.token_address,
+                output_commitment: word,
+            },
+        )
+        .unwrap()
+        .into(),
+        clue: crate::fmd::create_clue(&keys.clue_key).unwrap().into(),
+    };
+    let params = abi::CrossTreeTransactParams {
+        token,
+        sources: vec![abi::InputSource {
+            treeId: U256::from(1),
+            merkleRoot: sdk::field_word(root),
+        }],
+        nullifiers: vec![nf],
+        noteCommitments: vec![id],
+        withdrawalAddress: Address::ZERO,
+        withdrawalAmount: U256::ZERO,
+        deadline: U256::from(2_000_000_100u64),
+        feeRecipient: Address::with_last_byte(32),
+        feeAmount: U256::from(1),
+    };
+    let op = crate::protocol::note_operation_id(
+        context().chain_id,
+        core(),
+        1,
+        &params,
+        Address::ZERO,
+        U256::ZERO,
+        std::slice::from_ref(&delivery),
+    )
+    .unwrap();
+    let mut packed = (delivery.ciphertext.len() as u16).to_be_bytes().to_vec();
+    packed.extend_from_slice(&delivery.ciphertext);
+    packed.extend_from_slice(&delivery.clue);
+    let hash = B256::with_last_byte(71);
+    let spend = CanonicalReceipt {
+        transaction_hash: hash,
+        block: block(11),
+        success: true,
+        logs: vec![
+            log(
+                &P::NoteOperation {
+                    operationId: op,
+                    token,
+                    kind: 1,
+                    outputCount: U256::from(1),
+                    deadline: params.deadline,
+                    feeRecipient: Address::with_last_byte(32),
+                    feeAmount: U256::from(1),
+                },
+                0,
+            ),
+            log(
+                &P::NoteStateTransition {
+                    operationId: op,
+                    sources: params.sources,
+                    nullifiers: vec![nf],
+                },
+                1,
+            ),
+            log(
+                &P::CommitmentsInserted {
+                    treeId: U256::from(1),
+                    startLeafIndex: 1,
+                    commitments: vec![id],
+                },
+                2,
+            ),
+            log(
+                &P::NoteOutputs {
+                    operationId: op,
+                    treeId: U256::from(1),
+                    startLeafIndex: 1,
+                    packedDeliveries: packed.into(),
+                },
+                3,
+            ),
+        ],
+    };
+    let original = project(&h.source.receipt.lock().unwrap());
+    let (base, script) = session(
+        &h,
+        true,
+        vec![
+            (
+                request(0, 11, "backward"),
+                page(0, 11, "backward", vec![project(&spend), original.clone()]),
+            ),
+            (
+                request(10, 11, "forward"),
+                page(10, 11, "forward", vec![original, project(&spend)]),
+            ),
+            (
+                request(11, 11, "forward"),
+                page(11, 11, "forward", vec![project(&spend)]),
+            ),
+        ],
+    );
+    // Force spent notes into the encrypted archive on the very first commit.
+    let records = Arc::new(MemoryAtomicRecords::default());
+    let open = || {
+        WalletSession::connect_with_public_history(
+            base.invisi.clone(),
+            base.wallet.clone(),
+            Arc::new(RecordWalletStore::with_recent_records(records.clone(), [17; 32], 0).unwrap()),
+            base.source.clone(),
+            "compact-restore",
+            base.public_history.clone().unwrap(),
+        )
+        .unwrap()
+    };
+    let s = open();
+    s.scan_compact_incremental(
+        &AppDecryptor::default(),
+        ScanOptions {
+            page_size: 1,
+            ..Default::default()
+        },
+        &CancellationToken::default(),
+        |_| Ok(()),
+    )
+    .unwrap();
+    let check = || {
+        let s = open();
+        let history = s.history(None).unwrap();
+        assert!(history.outgoing.is_empty());
+        assert_eq!(history.recovered_spends.len(), 1);
+        let r = &history.recovered_spends[0];
+        assert_eq!(
+            (r.transaction_hash, r.debited, r.returned),
+            (hash, U256::from(70), U256::from(57))
+        );
+        assert_eq!(r.owned_outputs, vec![id]);
+        let terms = r.amounts.as_ref().unwrap();
+        assert_eq!(terms.payment, U256::from(12));
+        assert_eq!(terms.fee, U256::from(1));
+        assert_eq!(terms.inputs, vec![(h.commitment, U256::from(70))]);
+        assert!(terms.fee_recipients.contains(&Address::with_last_byte(32)));
+        assert_eq!(history.missing_spends_from, None);
+        assert_eq!(s.balance(token).unwrap().known, U256::from(57));
+        assert!(s.snapshot().unwrap().operations.is_empty());
+    };
+    check();
+    let mut old = s.snapshot().unwrap();
+    old.spend_index = SpendIndex::default();
+    s.commit(old).unwrap();
+    assert_eq!(s.history(None).unwrap().missing_spends_from, Some(10));
+    let cancel = CancellationToken::default();
+    cancel.cancel();
+    assert!(s.recover_spend_history(None, &cancel).is_err());
+    for _ in 0..2 {
+        assert_eq!(
+            s.recover_spend_history(None, &CancellationToken::default())
+                .unwrap(),
+            None
+        );
+        check();
+    }
+    let mut legacy = s.snapshot().unwrap();
+    let mut index = serde_json::to_value(&legacy.spend_index).unwrap();
+    for entry in index["entries"].as_object_mut().unwrap().values_mut() {
+        entry.as_object_mut().unwrap().remove("terms");
+    }
+    legacy.spend_index = serde_json::from_value(index).unwrap();
+    s.commit(legacy).unwrap();
+    let partial = s.history(None).unwrap();
+    assert_eq!(partial.missing_spends_from, Some(11));
+    assert!(partial.recovered_spends[0].amounts.is_none());
+    s.recover_spend_history(None, &CancellationToken::default())
+        .unwrap();
+    check();
+    assert!(script.lock().unwrap().is_empty());
+    assert_eq!(h.source.receipt_reads.load(Ordering::SeqCst), 0);
+    // An ordinary later refresh must not prune the old archived input.
+    let mut newer = s.snapshot().unwrap();
+    assert!(!newer.notes.contains_key(&h.commitment));
+    newer.spend_index.finish(&newer.notes, Some(11));
+    s.commit(newer).unwrap();
+    check();
+    let state = s.snapshot().unwrap();
+    s.rewind_compact_wallet(
+        state.revision,
+        Some(block(10)),
+        state.public_history_generation,
+    )
+    .unwrap();
+    assert!(s.history(None).unwrap().recovered_spends.is_empty());
+}

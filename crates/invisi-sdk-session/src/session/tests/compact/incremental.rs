@@ -400,3 +400,259 @@ fn cached_page_never_masks_a_same_height_reorg() {
     assert!(s.snapshot().unwrap().operations.is_empty());
     assert!(script.lock().unwrap().is_empty());
 }
+
+#[test]
+fn tracked_payment_batches_planning_but_rechecks_exact_call_and_live_inventory() {
+    let mut h = harness();
+    let (s, script) = session(&h, true, vec![first(&h)]);
+    s.scan(&AppDecryptor::default(), ScanOptions::default())
+        .unwrap();
+    let s = s.with_compact_cache(Arc::default());
+    h.session = s.clone();
+    let payment = tracked_sweep(&h);
+    tip(&h, 11);
+    h.chain.height.store(12, Ordering::SeqCst);
+    let hash = B256::with_last_byte(8);
+    h.source
+        .extra_receipts
+        .lock()
+        .unwrap()
+        .push(CanonicalReceipt {
+            transaction_hash: hash,
+            block: block(11),
+            logs: vec![],
+            success: false,
+        });
+    {
+        let mut tx = h.source.transaction.lock().unwrap();
+        let tx = tx.as_mut().unwrap();
+        tx.block = Some(block(11));
+        tx.input.push(1);
+    }
+    script.lock().unwrap().push_back(pinned((
+        request(11, 11, "forward"),
+        page(11, 11, "forward", vec![]),
+    )));
+    let reads = h.chain.nullifier_reads.load(Ordering::SeqCst);
+    let receipts = h.source.receipt_reads.load(Ordering::SeqCst);
+    assert!(scan(&s, ScanOptions::default())
+        .unwrap_err()
+        .contains("exported call"));
+    let state = s.snapshot().unwrap();
+    assert_eq!(state.discovery_through, Some(block(10)));
+    assert_eq!(
+        state.notes[&h.commitment].reserved_by.as_deref(),
+        Some(payment.id())
+    );
+    h.source
+        .transaction
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .input
+        .pop();
+    scan(&s, ScanOptions::default()).unwrap();
+    assert!(script.lock().unwrap().is_empty());
+    let state = s.snapshot().unwrap();
+    assert_eq!(state.discovery_through, Some(block(11)));
+    assert_eq!(state.observed_through, Some(block(12)));
+    assert_eq!(
+        state.operations[payment.id()].status,
+        OperationStatus::Reverted
+    );
+    assert!(state.notes[&h.commitment].reserved_by.is_none());
+    assert_eq!(h.chain.nullifier_reads.load(Ordering::SeqCst), reads + 2);
+    assert_eq!(h.source.receipt_reads.load(Ordering::SeqCst), receipts + 2);
+    assert_eq!(
+        h.chain.discovery_reads.lock().unwrap().as_slice(),
+        &[(vec![10, 11, 12], false), (vec![10, 11, 12], false)]
+    );
+}
+
+#[test]
+fn receipt_ahead_of_discovery_never_replays_history_from_the_original_note() {
+    let h = harness();
+    let (s, script) = session(&h, true, vec![first(&h)]);
+    scan(&s, ScanOptions::default()).unwrap();
+    let payment = s.prepare_transfer(transfer(&h)).unwrap();
+    let mut state = s.snapshot().unwrap();
+    let op = state.operations.get_mut(payment.id()).unwrap();
+    op.transaction_hash = Some(B256::with_last_byte(42));
+    op.externalized = true;
+    op.status = OperationStatus::Confirmed;
+    op.resolved_at = Some(block(12));
+    state.observed_through = Some(block(12));
+    let note = state.notes.get_mut(&h.commitment).unwrap();
+    note.spent = true;
+    note.reserved_by = None;
+    s.commit(state).unwrap();
+    assert_eq!(s.history(None).unwrap().missing_spends_from, None);
+    let calls = h.source.block_reads.load(Ordering::SeqCst);
+    assert_eq!(
+        s.recover_spend_history(None, &CancellationToken::default())
+            .unwrap(),
+        None
+    );
+    assert_eq!(h.source.block_reads.load(Ordering::SeqCst), calls);
+    assert!(script.lock().unwrap().is_empty());
+    let mut state = s.snapshot().unwrap();
+    assert_eq!(state.discovery_through, Some(block(10)));
+    state.discovery_through = Some(block(12));
+    // A genuine missing entry on a covered interval must remain repairable.
+    assert_eq!(state.spend_index.project(&state, None).unwrap().1, Some(10));
+}
+
+// Count physical transport calls (a JSON-RPC batch is one HTTP request).
+// Run the same wallet against both planners while its receipt is still pending.
+#[test]
+fn tracked_payment_protocol_request_budget() {
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
+    struct Endpoint {
+        deployment: rpc::ProtocolDeployment,
+        tip: Arc<AtomicU64>,
+        calls: Arc<AtomicUsize>,
+    }
+    impl Endpoint {
+        fn reply(&self, q: &Value) -> Value {
+            let current = self.tip.load(Ordering::SeqCst);
+            let number = match q["params"][0]["block"].as_str() {
+                Some("0xa") => 10,
+                _ => current,
+            };
+            let header = |number, parent_hash| alloy_consensus::Header {
+                number,
+                timestamp: block(number).timestamp,
+                parent_hash,
+                ..Default::default()
+            };
+            let parent = if number == 10 {
+                block(9).hash
+            } else {
+                header(10, block(9).hash).hash_slow()
+            };
+            let value = header(number, parent);
+            let hash = value.hash_slow();
+            let mut result =
+                json!({"deployment":self.deployment,"apiVersion":"v1","protocolVersion":"1"});
+            match q["method"].as_str().unwrap() {
+                "invisi_getStatus" => {
+                    result["indexedHead"] = json!(CanonicalBlock {
+                        hash,
+                        parent_hash: parent,
+                        ..block(number)
+                    });
+                }
+                "invisi_getEvents" => {
+                    result = if number == 10 {
+                        page(0, 10, "backward", vec![])
+                    } else {
+                        page(11, 11, "forward", vec![])
+                    };
+                    result["covered"]["endHash"] = json!(hash);
+                }
+                "invisi_readChainState" => match q["params"][0]["kind"].as_str().unwrap() {
+                    "header" => {
+                        result["header"] = json!(value);
+                        result["headerHash"] = json!(hash);
+                    }
+                    "code" => result["data"] = json!("0x1234"),
+                    "receipt" => result["receipt"] = Value::Null,
+                    _ => panic!("unexpected state read {q}"),
+                },
+                _ => panic!("unexpected request {q}"),
+            }
+            json!({"jsonrpc":"2.0", "id": q["id"], "result":result})
+        }
+    }
+    impl rpc::RpcTransport for Endpoint {
+        fn send(&self, q: &Value) -> rpc::Result<Value> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(match q.as_array() {
+                Some(rows) => Value::Array(rows.iter().map(|q| self.reply(q)).collect()),
+                None => self.reply(q),
+            })
+        }
+    }
+    let run = |fast: bool| {
+        let h = harness();
+        let deployment = rpc::ProtocolDeployment {
+            chain_id: context().chain_id.to_string(),
+            protocol: rpc::ContractDeployment {
+                address: core(),
+                runtime_code_hash: alloy_primitives::keccak256([0x12, 0x34]),
+                from_block: 0,
+            },
+            registry: None,
+            broadcaster_registry: None,
+        };
+        let reject = || Transport(Arc::new(Mutex::new(VecDeque::new())));
+        let source = Arc::new(
+            rpc::ProtocolRpcClient::new(
+                reject(),
+                rpc::TrustedProvider::new(reject(), deployment.clone()).unwrap(),
+                deployment.clone(),
+            )
+            .unwrap(),
+        );
+        let tip = Arc::new(AtomicU64::new(10));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut s = WalletSession::connect(
+            h.session.invisi.clone(),
+            h.session.wallet.clone(),
+            h.store.clone(),
+            source,
+            "count-tracked",
+        )
+        .unwrap()
+        .with_trusted_compact_sync(
+            Endpoint {
+                deployment: deployment.clone(),
+                tip: tip.clone(),
+                calls: calls.clone(),
+            },
+            deployment,
+        )
+        .unwrap();
+        scan(&s, ScanOptions::default()).unwrap();
+        let mut funding = sdk::empty_funding();
+        funding.payer = h.session.wallet.owner_address();
+        funding.amount = h.note.amount;
+        let mut op = h
+            .session
+            .prepare_shield(sdk::ShieldPreparation {
+                token: sdk::word_address(h.note.token_address).unwrap(),
+                outputs: vec![sdk::NoteOutput::from_note(
+                    h.note.clone(),
+                    Some(h.session.wallet.receiving_keys()),
+                )
+                .unwrap()],
+                funding,
+                fee: sdk::Fee::default(),
+                deadline: 2_000_000_100,
+            })
+            .unwrap()
+            .ready()
+            .unwrap();
+        op.calldata(h.session.wallet.owner_address()).unwrap();
+        op.track_transaction(B256::with_last_byte(7)).unwrap();
+        let mut state = s.snapshot().unwrap();
+        state.operations = h.session.snapshot().unwrap().operations;
+        s.commit(state).unwrap();
+        tip.store(11, Ordering::SeqCst);
+        h.chain.offline.store(true, Ordering::SeqCst);
+        if !fast {
+            s.discovery = None;
+        }
+        calls.store(0, Ordering::SeqCst);
+        scan(&s, ScanOptions::default()).unwrap();
+        let state = s.snapshot().unwrap();
+        assert_eq!(state.discovery_through.unwrap().number, 11);
+        assert_eq!(state.operations[op.id()].status, OperationStatus::Submitted);
+        calls.load(Ordering::SeqCst)
+    };
+    let full = run(false);
+    let fast = run(true);
+    eprintln!("pending receipt HTTP requests: full={full}, incremental={fast}");
+    assert!(fast < full && fast <= 12);
+}

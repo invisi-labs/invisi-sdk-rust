@@ -8,6 +8,29 @@ use rpc::{EventBatch, EventDirection, EventRange, MAX_EVENT_BLOCKS};
 /// coverage or progress callback occurred. Retry the missing ranges later.
 pub const COMPACT_HISTORY_PENDING: &str = "no indexed compact coverage yet";
 
+fn audit_page(source: &dyn SessionSource, projections: &[CanonicalReceipt]) -> Result<bool> {
+    let mut expected = BTreeMap::new();
+    for tx in projections {
+        if expected
+            .insert(tx.block.number, &tx.block)
+            .is_some_and(|old| old != &tx.block)
+        {
+            return Err("conflicting compact block".into());
+        }
+    }
+    if expected.is_empty() {
+        return Ok(false);
+    }
+    let numbers = expected.keys().copied().collect::<Vec<_>>();
+    let Some(result) = source.compact_audit_headers(&numbers) else {
+        return Ok(false);
+    };
+    if result?.iter().ne(expected.into_values()) {
+        return Err("compact audit header mismatch".into());
+    }
+    Ok(true)
+}
+
 /// Only a locally relevant transaction requires independent evidence. An
 /// unresolved delivery always needs a real receipt for persistent retry.
 pub(super) struct CompactChecks<'a> {
@@ -15,10 +38,18 @@ pub(super) struct CompactChecks<'a> {
     indexed: BTreeMap<B256, &'a CanonicalReceipt>,
     audited: BTreeMap<B256, CanonicalReceipt>,
     headers: BTreeSet<B256>,
+    batch_verified: bool,
 }
 impl<'a> CompactChecks<'a> {
-    pub(super) fn new(session: &'a WalletSession, projections: &'a [CanonicalReceipt]) -> Self {
-        Self {
+    pub(super) fn new(
+        session: &'a WalletSession,
+        projections: &'a [CanonicalReceipt],
+    ) -> Result<Self> {
+        // Check every changed height in the public page, independent of wallet
+        // matches. Never publish private coverage on partial or conflicting replies.
+        let batch_verified = audit_page(session.source.as_ref(), projections)?;
+        Ok(Self {
+            batch_verified,
             session,
             indexed: projections
                 .iter()
@@ -26,7 +57,7 @@ impl<'a> CompactChecks<'a> {
                 .collect(),
             audited: BTreeMap::new(),
             headers: BTreeSet::new(),
-        }
+        })
     }
 
     pub(super) fn receipt(&mut self, hash: B256) -> Result<&CanonicalReceipt> {
@@ -61,6 +92,13 @@ impl<'a> CompactChecks<'a> {
     }
 
     pub(super) fn relevant(&mut self, hash: B256) -> Result<()> {
+        if self.batch_verified {
+            return self
+                .indexed
+                .contains_key(&hash)
+                .then_some(())
+                .ok_or_else(|| "missing compact transaction".into());
+        }
         if !self.session.source.trusts_compact_events() {
             self.receipt(hash)?;
         } else {
@@ -119,7 +157,8 @@ impl WalletSession {
         cancel: &CancellationToken,
         progress: impl FnMut(&RefreshResult) -> Result<()>,
     ) -> Result<RefreshResult> {
-        self.scan_compact_inner(decryptor, options, Some(behavior), cancel, progress)
+        self.sync_view()
+            .scan_compact_inner(decryptor, options, Some(behavior), cancel, progress)
     }
 
     /// Background discovery only. Apply compact spends, check affected inputs
@@ -132,7 +171,8 @@ impl WalletSession {
         cancel: &CancellationToken,
         progress: impl FnMut(&RefreshResult) -> Result<()>,
     ) -> Result<RefreshResult> {
-        self.scan_compact_inner(decryptor, options, None, cancel, progress)
+        self.sync_view()
+            .scan_compact_inner(decryptor, options, None, cancel, progress)
     }
 
     fn scan_compact_inner(
@@ -378,20 +418,7 @@ impl CompactScan<'_> {
                 block_hash: None,
             };
             let mut scanner = self.session.source.compact_scanner(&range)?;
-            let d = scanner.deployment();
-            if scanner.range() != &range
-                || d.chain_id().map_err(|e| e.to_string())? != self.session.scope.context.chain_id
-                || sdk::address_word(d.protocol.address)
-                    != self.session.scope.context.protocol_address
-                || d.protocol.from_block != self.session.source.deployment_start()
-                || self
-                    .session
-                    .source
-                    .runtime_code_hash()
-                    .is_some_and(|h| h != d.protocol.runtime_code_hash)
-            {
-                return Err("compact scanner range or deployment mismatch".into());
-            }
+            validate_scanner(self.session, &scanner, &range)?;
             let mut reached_end = false;
             let mut covered = false;
             while !scanner.finished() {
@@ -491,31 +518,7 @@ impl CompactScan<'_> {
             if !forward {
                 chunk.reverse();
             }
-            let core = sdk::word_address(self.session.scope.context.protocol_address)?;
-            let mut projections = Vec::new();
-            for block in chunk {
-                let header = block.header();
-                if header.number == end && header != anchor {
-                    return Err("compact event header disagrees with wallet anchor".into());
-                }
-                for tx in block.transactions {
-                    let logs = tx
-                        .logs
-                        .into_iter()
-                        .filter(|log| log.address == core)
-                        .collect::<Vec<_>>();
-                    if !logs.is_empty() {
-                        // Reuse the protocol decoder's transaction-local insertion,
-                        // operation ID and delivery checks. Never persist this projection.
-                        projections.push(CanonicalReceipt {
-                            transaction_hash: tx.tx_hash,
-                            block: header.clone(),
-                            success: true,
-                            logs,
-                        });
-                    }
-                }
-            }
+            let projections = projections(self.session, chunk, &anchor)?;
             self.commit(start, anchor, projections, mode)?;
             if done {
                 break;
@@ -619,6 +622,9 @@ impl SessionSource for CompactReads {
     fn indexed_head(&self) -> Result<CanonicalBlock> {
         self.0.indexed_head()
     }
+    fn compact_audit_headers(&self, numbers: &[u64]) -> Option<Result<Vec<CanonicalBlock>>> {
+        self.0.compact_audit_headers(numbers)
+    }
     fn trusts_compact_events(&self) -> bool {
         self.0.trusts_compact_events()
     }
@@ -648,4 +654,57 @@ impl SessionSource for CompactReads {
     ) -> Result<Vec<Membership>> {
         self.0.compact_memberships(inputs, block)
     }
+}
+
+pub(super) fn validate_scanner(
+    session: &WalletSession,
+    scanner: &rpc::EventScanner<'_>,
+    range: &EventRange,
+) -> Result<()> {
+    let d = scanner.deployment();
+    if scanner.range() != range
+        || d.chain_id().map_err(|e| e.to_string())? != session.scope.context.chain_id
+        || sdk::address_word(d.protocol.address) != session.scope.context.protocol_address
+        || d.protocol.from_block != session.source.deployment_start()
+        || session
+            .source
+            .runtime_code_hash()
+            .is_some_and(|h| h != d.protocol.runtime_code_hash)
+    {
+        return Err("compact scanner range or deployment mismatch".into());
+    }
+    Ok(())
+}
+
+pub(super) fn projections(
+    session: &WalletSession,
+    chunk: Vec<rpc::EventBlock>,
+    anchor: &CanonicalBlock,
+) -> Result<Vec<CanonicalReceipt>> {
+    let core = sdk::word_address(session.scope.context.protocol_address)?;
+    let mut projections = Vec::new();
+    for block in chunk {
+        let header = block.header();
+        if header.number == anchor.number && &header != anchor {
+            return Err("compact event header disagrees with wallet anchor".into());
+        }
+        for tx in block.transactions {
+            let logs = tx
+                .logs
+                .into_iter()
+                .filter(|log| log.address == core)
+                .collect::<Vec<_>>();
+            if !logs.is_empty() {
+                // Reuse the protocol decoder's transaction-local insertion,
+                // operation ID and delivery checks. Never persist this projection.
+                projections.push(CanonicalReceipt {
+                    transaction_hash: tx.tx_hash,
+                    block: header.clone(),
+                    success: true,
+                    logs,
+                });
+            }
+        }
+    }
+    Ok(projections)
 }

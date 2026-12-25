@@ -406,7 +406,7 @@ impl WalletSession {
             }
             history.store.receipt_snapshot(&history.scope)?
         } else {
-            if self.source.trusts_compact_events()
+            if (self.trusted_sync.is_some() || self.source.trusts_compact_events())
                 && !state.invalidated
                 && state.discovery_ranges.is_empty()
                 && state.discovery_through.is_none()

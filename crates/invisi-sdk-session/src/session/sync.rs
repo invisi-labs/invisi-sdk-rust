@@ -1289,6 +1289,7 @@ impl PendingWalletRefresh {
                     &records,
                     &owned_inputs,
                     reverse_gap && session.source.trusts_compact_events(),
+                    session.scope.owner_address,
                 )? {
                     checks.relevant(receipt.transaction_hash)?;
                 }
@@ -1526,6 +1527,7 @@ impl PendingWalletRefresh {
             next.spend_index.finish(
                 &next.notes,
                 next.discovery_through.as_ref().map(|b| b.number),
+                session.scope.owner_address,
             );
         }
         if let (Some(index), Some(end)) = (&mut next.compact_inventory, &next.discovery_through) {

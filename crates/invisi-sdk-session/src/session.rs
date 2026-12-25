@@ -571,7 +571,21 @@ impl WalletSession {
                 entry.id.clone(),
             )
         });
-        let (recovered_spends, missing_spends_from) = state.spend_index.project(&state, token)?;
+        let (mut recovered_spends, missing_spends_from) =
+            state.spend_index.project(&state, token)?;
+        let pending = outgoing
+            .iter()
+            .filter(|o| {
+                o.transaction_hash.is_none()
+                    && state
+                        .operations
+                        .get(&o.id)
+                        .is_some_and(|r| r.broadcaster_submission_id.is_some())
+            })
+            .flat_map(|o| o.intent.outputs.iter().map(|n| n.commitment))
+            .collect();
+        let submitted = state.spend_index.pending_matches(&pending);
+        recovered_spends.retain(|s| !submitted.contains(&(s.transaction_hash, s.token)));
         self.ensure_history_generation(public_generation, state.revision)?;
         Ok(WalletHistory {
             recovered_spends,

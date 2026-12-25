@@ -343,7 +343,8 @@ fn independent_compact_scan_checks_only_owned_transactions_and_rejects_disagreem
         assert_eq!(result.is_err(), conflict);
         assert_eq!(
             h.source.receipt_reads.load(Ordering::SeqCst),
-            usize::from(owned)
+            // The fixture's deposit payer is ours even for an external recipient.
+            1
         );
         assert_eq!(
             h.source.membership_reads.load(Ordering::SeqCst),
@@ -2275,11 +2276,27 @@ fn trusted_compact_preview_is_local_and_never_authorizes_a_payment() {
 
 #[test]
 fn compact_spend_history_recovers_change_after_reinstall_reverse_pages_and_upgrade() {
+    check_restored_spend(U256::ZERO, false);
+}
+
+#[test]
+fn mixed_funding_recovers_principal_and_change_once() {
+    check_restored_spend(U256::from(5), false);
+}
+
+#[test]
+fn public_funding_with_hidden_amount_returns_private_change() {
+    check_restored_spend(U256::from(70), true);
+}
+
+fn check_restored_spend(funding: U256, public_only: bool) {
     let h = harness();
     h.chain.height.store(11, Ordering::SeqCst);
     h.source.indexed_height.store(11, Ordering::SeqCst);
     let nf = sdk::field_word(h.note.nullifier().unwrap());
-    h.chain.spent.lock().unwrap().insert(nf);
+    if !public_only {
+        h.chain.spent.lock().unwrap().insert(nf);
+    }
     let token = sdk::word_address(h.note.token_address).unwrap();
     let mut change = h.note.clone();
     change.amount = U256::from(57);
@@ -2309,7 +2326,7 @@ fn compact_spend_history_recovers_change_after_reinstall_reverse_pages_and_upgra
         .into(),
         clue: crate::fmd::create_clue(&keys.clue_key).unwrap().into(),
     };
-    let params = abi::CrossTreeTransactParams {
+    let mut params = abi::CrossTreeTransactParams {
         token,
         sources: vec![abi::InputSource {
             treeId: U256::from(1),
@@ -2323,13 +2340,22 @@ fn compact_spend_history_recovers_change_after_reinstall_reverse_pages_and_upgra
         feeRecipient: Address::with_last_byte(32),
         feeAmount: U256::from(1),
     };
+    if public_only {
+        params.sources.clear();
+        params.nullifiers.clear();
+    }
+    let payer = if funding.is_zero() {
+        Address::ZERO
+    } else {
+        h.session.wallet.owner_address()
+    };
     let op = crate::protocol::note_operation_id(
         context().chain_id,
         core(),
         1,
         &params,
-        Address::ZERO,
-        U256::ZERO,
+        payer,
+        funding,
         std::slice::from_ref(&delivery),
     )
     .unwrap();
@@ -2337,7 +2363,7 @@ fn compact_spend_history_recovers_change_after_reinstall_reverse_pages_and_upgra
     packed.extend_from_slice(&delivery.ciphertext);
     packed.extend_from_slice(&delivery.clue);
     let hash = B256::with_last_byte(71);
-    let spend = CanonicalReceipt {
+    let mut spend = CanonicalReceipt {
         transaction_hash: hash,
         block: block(11),
         success: true,
@@ -2381,6 +2407,20 @@ fn compact_spend_history_recovers_change_after_reinstall_reverse_pages_and_upgra
             ),
         ],
     };
+    if public_only {
+        spend.logs.remove(1);
+    }
+    if !funding.is_zero() {
+        spend.logs.push(log(
+            &P::PublicDeposit {
+                operationId: op,
+                token,
+                payer,
+                amount: funding,
+            },
+            4,
+        ));
+    }
     let original = project(&h.source.receipt.lock().unwrap());
     let (base, script) = session(
         &h,
@@ -2424,11 +2464,27 @@ fn compact_spend_history_recovers_change_after_reinstall_reverse_pages_and_upgra
         |_| Ok(()),
     )
     .unwrap();
+    if public_only {
+        let history = open().history(None).unwrap();
+        assert_eq!(history.recovered_spends.len(), 2);
+        let row = &history.recovered_spends[0];
+        assert_eq!(row.owned_outputs, vec![id]);
+        assert_eq!(row.returned, U256::from(57));
+        assert_eq!(row.amounts.as_ref().unwrap().payment, U256::from(12));
+        assert_eq!(s.balance(token).unwrap().known, U256::from(127));
+        assert!(history.outgoing.is_empty());
+        return;
+    }
     let check = || {
         let s = open();
         let history = s.history(None).unwrap();
         assert!(history.outgoing.is_empty());
-        assert_eq!(history.recovered_spends.len(), 1);
+        assert_eq!(history.recovered_spends.len(), 2);
+        let shield = &history.recovered_spends[1];
+        assert_eq!(shield.debited, U256::ZERO);
+        assert_eq!(shield.amounts.as_ref().unwrap().funding, U256::from(70));
+        assert_eq!(shield.amounts.as_ref().unwrap().payment, U256::from(70));
+        assert!(shield.owned_outputs.is_empty());
         let r = &history.recovered_spends[0];
         assert_eq!(
             (r.transaction_hash, r.debited, r.returned),
@@ -2436,7 +2492,8 @@ fn compact_spend_history_recovers_change_after_reinstall_reverse_pages_and_upgra
         );
         assert_eq!(r.owned_outputs, vec![id]);
         let terms = r.amounts.as_ref().unwrap();
-        assert_eq!(terms.payment, U256::from(12));
+        assert_eq!(terms.funding, funding);
+        assert_eq!(terms.payment, U256::from(12) + funding);
         assert_eq!(terms.fee, U256::from(1));
         assert_eq!(terms.inputs, vec![(h.commitment, U256::from(70))]);
         assert!(terms.fee_recipients.contains(&Address::with_last_byte(32)));
@@ -2472,7 +2529,10 @@ fn compact_spend_history_recovers_change_after_reinstall_reverse_pages_and_upgra
     incomplete.notes.insert(id, resolved_change);
     let (rows, _) = incomplete.spend_index.project(&incomplete, None).unwrap();
     assert_eq!(rows[0].returned, U256::from(57));
-    assert_eq!(rows[0].amounts.as_ref().unwrap().payment, U256::from(12));
+    assert_eq!(
+        rows[0].amounts.as_ref().unwrap().payment,
+        U256::from(12) + funding
+    );
     let mut old = s.snapshot().unwrap();
     old.spend_index = SpendIndex::default();
     s.commit(old).unwrap();
@@ -2491,7 +2551,9 @@ fn compact_spend_history_recovers_change_after_reinstall_reverse_pages_and_upgra
     let mut legacy = s.snapshot().unwrap();
     let mut index = serde_json::to_value(&legacy.spend_index).unwrap();
     for entry in index["entries"].as_object_mut().unwrap().values_mut() {
-        entry.as_object_mut().unwrap().remove("terms");
+        if !entry["inputs"].as_array().unwrap().is_empty() {
+            entry.as_object_mut().unwrap().remove("terms");
+        }
     }
     legacy.spend_index = serde_json::from_value(index).unwrap();
     s.commit(legacy).unwrap();
@@ -2506,7 +2568,9 @@ fn compact_spend_history_recovers_change_after_reinstall_reverse_pages_and_upgra
     // An ordinary later refresh must not prune the old archived input.
     let mut newer = s.snapshot().unwrap();
     assert!(!newer.notes.contains_key(&h.commitment));
-    newer.spend_index.finish(&newer.notes, Some(11));
+    newer
+        .spend_index
+        .finish(&newer.notes, Some(11), s.scope.owner_address);
     s.commit(newer).unwrap();
     check();
     let state = s.snapshot().unwrap();
@@ -2517,4 +2581,134 @@ fn compact_spend_history_recovers_change_after_reinstall_reverse_pages_and_upgra
     )
     .unwrap();
     assert!(s.history(None).unwrap().recovered_spends.is_empty());
+}
+
+#[test]
+fn public_funding_recovers_batch_by_payer_without_private_inputs_or_payment_state() {
+    for (ours, sponsored) in [(true, false), (true, true), (false, true)] {
+        let h = harness();
+        let payer = if ours {
+            h.session.wallet.owner_address()
+        } else {
+            Address::with_last_byte(99)
+        };
+        let recipient = wallet(2);
+        let keys = recipient.receiving_keys();
+
+        let initial = h.note.clone();
+        let mut second = initial.clone();
+        second.nonce += U256::from(1);
+        let notes = [initial, second];
+        let leaves = notes.each_ref().map(|note| note.commitment().unwrap());
+        let commitments = leaves.map(sdk::field_word);
+        let deliveries: Vec<abi::Delivery> = notes
+            .iter()
+            .zip(leaves)
+            .map(|(note, leaf)| abi::Delivery {
+                ciphertext: crate::delivery::encrypt_note(
+                    &keys.viewing_public_key,
+                    note,
+                    &crate::delivery::DeliveryContext {
+                        context: context(),
+                        token_address: note.token_address,
+                        output_commitment: leaf,
+                    },
+                )
+                .unwrap()
+                .into(),
+                clue: crate::fmd::create_clue(&keys.clue_key).unwrap().into(),
+            })
+            .collect();
+
+        let token = sdk::word_address(h.note.token_address).unwrap();
+        let fee = U256::from(u64::from(sponsored));
+        let amount = h.note.amount * U256::from(2) + fee;
+        let params = abi::CrossTreeTransactParams {
+            token,
+            sources: vec![],
+            nullifiers: vec![],
+            noteCommitments: commitments.to_vec(),
+            withdrawalAddress: Address::ZERO,
+            withdrawalAmount: U256::ZERO,
+            deadline: U256::from(2_000_000_100u64),
+            feeRecipient: if sponsored {
+                Address::with_last_byte(32)
+            } else {
+                Address::ZERO
+            },
+            feeAmount: fee,
+        };
+        let op = crate::protocol::note_operation_id(
+            context().chain_id,
+            core(),
+            0,
+            &params,
+            payer,
+            amount,
+            &deliveries,
+        )
+        .unwrap();
+        let mut logs = shield_receipt_logs(
+            h.note.token_address,
+            payer,
+            amount,
+            params.deadline,
+            deliveries,
+            P::CommitmentsInserted {
+                treeId: U256::from(1),
+                startLeafIndex: 0,
+                commitments: commitments.to_vec(),
+            },
+        );
+        logs[0] = log(
+            &P::NoteOperation {
+                operationId: op,
+                token,
+                kind: 0,
+                outputCount: U256::from(2),
+                deadline: params.deadline,
+                feeRecipient: params.feeRecipient,
+                feeAmount: fee,
+            },
+            0,
+        );
+        logs[1] = log(
+            &P::PublicDeposit {
+                operationId: op,
+                token,
+                payer,
+                amount,
+            },
+            1,
+        );
+        let mut outputs = event::<P::NoteOutputs>(&logs[3]);
+        outputs.operationId = op;
+        logs[3] = log(&outputs, 3);
+        h.source.receipt.lock().unwrap().logs = logs;
+        let (s, _) = session(&h, true, vec![first(&h)]);
+        s.scan_compact(
+            &AppDecryptor {
+                nonrecipient: true,
+                ..Default::default()
+            },
+            ScanOptions::default(),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let history = s.history(None).unwrap();
+            assert!(history.incoming.is_empty() && history.outgoing.is_empty());
+            assert_eq!(history.recovered_spends.len(), usize::from(ours));
+            if ours {
+                let row = &history.recovered_spends[0];
+                let amounts = row.amounts.as_ref().unwrap();
+                assert_eq!(
+                    (amounts.funding, amounts.payment, amounts.fee),
+                    (amount, amount - fee, fee)
+                );
+                assert!(amounts.inputs.is_empty() && row.debited.is_zero());
+            }
+            assert!(s.snapshot().unwrap().operations.is_empty());
+            assert_eq!(s.balance(token).unwrap().known, U256::ZERO);
+        }
+    }
 }

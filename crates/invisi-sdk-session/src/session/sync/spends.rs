@@ -24,6 +24,9 @@ struct Spend {
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct SpendTerms {
+    #[serde(default)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    public_transfer: bool,
     fee: U256,
     recipient: Address,
     deposit: Option<(Address, U256)>,
@@ -54,6 +57,19 @@ pub struct RecoveredSpend {
 }
 
 impl SpendIndex {
+    // A relay may index the operation before the local submission has a hash.
+    // Match its exact output commitments, never its amount or timestamp.
+    pub(crate) fn pending_matches(&self, pending: &BTreeSet<B256>) -> BTreeSet<(B256, Address)> {
+        if pending.is_empty() {
+            return BTreeSet::new();
+        }
+        self.entries
+            .values()
+            .filter(|op| op.outputs.iter().any(|c| pending.contains(c)))
+            .map(|op| (op.tx, op.token))
+            .collect()
+    }
+
     pub(crate) fn empty(&self) -> bool {
         self.entries.is_empty() && self.known_spent.is_empty()
     }
@@ -69,32 +85,29 @@ impl SpendIndex {
         decoded: &protocol::ReceiptOutputs,
         known: &BTreeSet<B256>,
         retain_unknown: bool,
+        owner: Address,
     ) -> Result<bool> {
         let mut relevant = false;
         for (_, event) in &decoded.events {
-            let P::InvisiCoreEvents::NoteStateTransition(v) = event else {
+            // Public-only sends and shields have no NoteStateTransition.
+            // The authenticated deposit payer is independent of the gas sender.
+            let P::InvisiCoreEvents::NoteOperation(operation) = event else {
                 continue;
             };
-            let owned = v
-                .nullifiers
-                .iter()
-                .any(|nf| known.contains(nf) || self.known_spent.contains(nf));
-            // Bounded reverse-scan hints. Missing hints are repaired from compact
-            // events after contiguous coverage, including on upgrades.
-            if !owned && (!retain_unknown || self.entries.len() >= 4096) {
-                continue;
-            }
-            let operation = decoded
+            let inputs = decoded
                 .events
                 .iter()
                 .find_map(|(_, e)| match e {
-                    P::InvisiCoreEvents::NoteOperation(op) if op.operationId == v.operationId => {
-                        Some(op)
+                    P::InvisiCoreEvents::NoteStateTransition(t)
+                        if t.operationId == operation.operationId =>
+                    {
+                        Some(t.nullifiers.as_slice())
                     }
                     _ => None,
                 })
-                .ok_or("missing spend operation")?;
+                .unwrap_or_default();
             let mut terms = SpendTerms {
+                public_transfer: inputs.is_empty() && operation.kind == 1,
                 fee: operation.feeAmount,
                 recipient: operation.feeRecipient,
                 deposit: None,
@@ -102,14 +115,26 @@ impl SpendIndex {
             };
             for (_, event) in &decoded.events {
                 match event {
-                    P::InvisiCoreEvents::PublicDeposit(d) if d.operationId == v.operationId => {
+                    P::InvisiCoreEvents::PublicDeposit(d)
+                        if d.operationId == operation.operationId =>
+                    {
                         terms.deposit = Some((d.payer, d.amount))
                     }
-                    P::InvisiCoreEvents::PublicWithdrawal(w) if w.operationId == v.operationId => {
+                    P::InvisiCoreEvents::PublicWithdrawal(w)
+                        if w.operationId == operation.operationId =>
+                    {
                         terms.withdrawal = Some((w.recipient, w.amount))
                     }
                     _ => {}
                 }
+            }
+            let owned = terms.deposit.is_some_and(|(payer, _)| payer == owner)
+                || inputs
+                    .iter()
+                    .any(|nf| known.contains(nf) || self.known_spent.contains(nf));
+            // Keep bounded reverse hints only for potentially owned spends.
+            if !owned && (inputs.is_empty() || !retain_unknown || self.entries.len() >= 4096) {
+                continue;
             }
             let outputs = decoded
                 .notes
@@ -118,7 +143,7 @@ impl SpendIndex {
                     decoded.events.iter().any(|(i, event)| {
                         n.leaf.log_index == *i
                             && matches!(event,
-                        P::InvisiCoreEvents::NoteOutputs(o) if o.operationId == v.operationId)
+                        P::InvisiCoreEvents::NoteOutputs(o) if o.operationId == operation.operationId)
                     })
                 })
                 .map(|n| n.leaf.commitment)
@@ -128,10 +153,10 @@ impl SpendIndex {
                 block: receipt.block.clone(),
                 token: operation.token,
                 terms: Some(terms),
-                inputs: v.nullifiers.clone(),
+                inputs: inputs.to_vec(),
                 outputs,
             };
-            if let Some(old) = self.entries.get(&v.operationId) {
+            if let Some(old) = self.entries.get(&operation.operationId) {
                 // An older encrypted index lacks terms. Only enrich the same operation.
                 if old != &spend
                     && (old.terms.is_some()
@@ -144,7 +169,7 @@ impl SpendIndex {
                     return Err("conflicting compact spend history".into());
                 }
             }
-            self.entries.insert(v.operationId, spend);
+            self.entries.insert(operation.operationId, spend);
             relevant |= owned;
         }
         Ok(relevant)
@@ -154,11 +179,18 @@ impl SpendIndex {
         &mut self,
         notes: &BTreeMap<B256, StoredNote>,
         through: Option<u64>,
+        owner: Address,
     ) {
         self.known_spent
             .extend(notes.values().filter(|n| n.spent).map(|n| n.nullifier));
         self.entries.retain(|_, op| {
-            if op.inputs.iter().any(|id| self.known_spent.contains(id)) {
+            if op
+                .terms
+                .as_ref()
+                .and_then(|t| t.deposit)
+                .is_some_and(|(payer, _)| payer == owner)
+                || op.inputs.iter().any(|id| self.known_spent.contains(id))
+            {
                 // Only matched spends survive the closing of the discovery gap.
                 true
             } else {
@@ -221,7 +253,17 @@ impl SpendIndex {
                 .iter()
                 .filter_map(|nf| inputs.get(nf))
                 .collect::<Vec<_>>();
-            if matched.is_empty() {
+            let own_deposit =
+                op.terms
+                    .as_ref()
+                    .and_then(|t| t.deposit)
+                    .is_some_and(|(payer, _)| {
+                        state
+                            .scope
+                            .as_ref()
+                            .is_some_and(|s| s.owner_address == payer)
+                    });
+            if matched.is_empty() && !(own_deposit && op.inputs.is_empty()) {
                 continue;
             }
             let row = result
@@ -255,7 +297,12 @@ impl SpendIndex {
                     .checked_add(note.input.note.amount)
                     .ok_or("spend total overflow")?;
             }
-            for id in &op.outputs {
+            // A direct shield to ourselves credits the private account. A
+            // transfer can return change even with purely public funding when
+            // the sender hides the amount by funding more than the payment.
+            let may_have_change =
+                !op.inputs.is_empty() || op.terms.as_ref().is_some_and(|t| t.public_transfer);
+            for id in op.outputs.iter().filter(|_| may_have_change) {
                 if let Some(note) = state.notes.get(id).filter(|note| {
                     note.transaction_hash == op.tx
                         && note.block == op.block
@@ -304,6 +351,8 @@ impl SpendIndex {
                 Some(a)
             });
         }
+        // Incomplete public-only evidence has no private delta to display.
+        result.retain(|_, row| !row.debited.is_zero() || row.amounts.is_some());
         // A receipt can consume a note before compact discovery reaches
         // the *spending* block. Replaying from the note's creation through
         // the old cursor cannot find that spend. Let normal discovery get
@@ -404,7 +453,13 @@ impl WalletSession {
             for receipt in &receipts {
                 let decoded =
                     protocol::decode_receipt_outputs_with_context(self.scope.context, receipt)?;
-                if state.spend_index.record(receipt, &decoded, &known, false)? {
+                if state.spend_index.record(
+                    receipt,
+                    &decoded,
+                    &known,
+                    false,
+                    self.scope.owner_address,
+                )? {
                     checks.relevant(receipt.transaction_hash)?;
                 }
             }

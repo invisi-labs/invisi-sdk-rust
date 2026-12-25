@@ -181,6 +181,33 @@ impl SpendIndex {
             .filter(|n| n.spent)
             .map(|n| (n.nullifier, n))
             .collect::<BTreeMap<_, _>>();
+        // A detected funds delivery may still belong to this wallet even when
+        // authentication failed. Until it is resolved, its value cannot be
+        // counted as an external payment or as known returned change.
+        let mut uncertain = BTreeSet::new();
+        if let Some(scope) = &state.scope {
+            for unresolved in state.unresolved_deliveries.values() {
+                if !unresolved.key.ends_with(":funds") {
+                    continue;
+                }
+                let decoded = protocol::decode_receipt_outputs_with_context(
+                    scope.context,
+                    &unresolved.receipt,
+                )?;
+                for note in decoded.notes {
+                    if unresolved.key
+                        == format!(
+                            "{}:{}:{}:funds",
+                            unresolved.receipt.transaction_hash,
+                            note.leaf.tree_id,
+                            note.leaf.leaf_index
+                        )
+                    {
+                        uncertain.insert(note.leaf.commitment);
+                    }
+                }
+            }
+        }
         let mut repair = None;
         let end = state.discovery_through.as_ref().map(|b| b.number);
         let mut used = BTreeSet::new();
@@ -244,7 +271,10 @@ impl SpendIndex {
             // Validate per operation before summing. One aggregate transaction can
             // include unrelated users, tokens and fee recipients.
             row.amounts = row.amounts.take().and_then(|mut a| {
-                let terms = op.terms.as_ref().filter(|_| complete)?;
+                let terms = op
+                    .terms
+                    .as_ref()
+                    .filter(|_| complete && !op.outputs.iter().any(|id| uncertain.contains(id)))?;
                 let funding = match terms.deposit {
                     Some((payer, amount))
                         if Some(payer) == state.scope.as_ref().map(|s| s.owner_address) =>

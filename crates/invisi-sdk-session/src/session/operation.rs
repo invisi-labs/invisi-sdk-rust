@@ -1129,7 +1129,15 @@ impl WalletSession {
         options: TransferPreparation,
         signature_funding: bool,
     ) -> sdk::PreparationResult<FeePreview> {
-        let mut options = options;
+        self.readonly_fee_preview(|view| {
+            view.preview_transfer_fee_inner(options, signature_funding)
+        })
+    }
+    fn preview_transfer_fee_inner(
+        &self,
+        mut options: TransferPreparation,
+        signature_funding: bool,
+    ) -> sdk::PreparationResult<FeePreview> {
         self.select_transfer_inputs(&mut options)?;
         let view = self.sync_view();
         let nonce = signature_funding.then_some(sdk::SignatureFundingNonce::Current);
@@ -1310,9 +1318,51 @@ impl WalletSession {
         options: ShieldPreparation,
         signature_funding: bool,
     ) -> sdk::PreparationResult<FeePreview> {
-        let view = self.sync_view();
-        let nonce = signature_funding.then_some(sdk::SignatureFundingNonce::Current);
-        FeePreview::from_prepared(view.build_shield(options, nonce)?.0)
+        self.readonly_fee_preview(|session| {
+            let view = session.sync_view();
+            let nonce = signature_funding.then_some(sdk::SignatureFundingNonce::Current);
+            FeePreview::from_prepared(view.build_shield(options, nonce)?.0)
+        })
+    }
+    fn readonly_fee_preview(
+        &self,
+        work: impl FnOnce(&Self) -> sdk::PreparationResult<FeePreview>,
+    ) -> sdk::PreparationResult<FeePreview> {
+        // Preview paths validate detached inventory, but must never invoke the
+        // ordinary snapshot's persistent reorg reconciliation.
+        let generation = self
+            .public_history
+            .as_ref()
+            .map(|history| history.snapshot().map(|state| state.generation))
+            .transpose()?;
+        let mut view = self.clone();
+        view.public_history = None;
+        let state = view.snapshot()?;
+        if state.invalidated
+            || generation.is_some_and(|current| {
+                state
+                    .public_history_generation
+                    .unwrap_or(if state.observed_through.is_some() {
+                        1
+                    } else {
+                        current
+                    })
+                    != current
+            })
+        {
+            return Err("wallet requires canonical resync".into());
+        }
+        let preview = work(&view)?;
+        let current = view.store.read_summary(&view.scope.key())?;
+        let current_generation = self
+            .public_history
+            .as_ref()
+            .map(|history| history.snapshot().map(|state| state.generation))
+            .transpose()?;
+        if current.revision != state.revision || current_generation != generation {
+            return Err("wallet changed during fee preview".into());
+        }
+        Ok(preview)
     }
     fn prepare_shield_internal(
         &self,

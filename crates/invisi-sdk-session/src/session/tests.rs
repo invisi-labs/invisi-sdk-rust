@@ -7105,3 +7105,63 @@ fn record_history_version_survives_height_only_commits_but_invalidates_on_wallet
         (revision + 3, revision + 3)
     );
 }
+
+#[test]
+fn fee_previews_reject_public_generation_drift_without_mutating_wallet() {
+    use crate::public_history::*;
+    for transfer_preview in [true, false] {
+        let h = synced();
+        // Include a live journal and reserved input in the state being protected.
+        let _operation = h.session.prepare_transfer(transfer(&h)).unwrap();
+        let history = Arc::new(
+            PublicHistory::new(
+                Arc::new(
+                    PublicHistoryStore::new(
+                        Arc::new(MemoryAtomicRecords::default()),
+                        Retention::default(),
+                    )
+                    .unwrap(),
+                ),
+                PublicHistoryScope {
+                    chain_id: context().chain_id,
+                    protocol_address: sdk::word_address(context().protocol_address).unwrap(),
+                    runtime_code_hash: B256::with_last_byte(42),
+                    deployment_block: 0,
+                },
+                h.source.clone(),
+            )
+            .unwrap(),
+        );
+        let session = h
+            .session
+            .clone()
+            .with_public_history(history.clone())
+            .unwrap();
+        let before = serde_json::to_value(h.store.snapshot(&session.scope.key()).unwrap()).unwrap();
+        history.store.rewind(&history.scope, None).unwrap();
+        let result = if transfer_preview {
+            session.preview_transfer_fee(transfer(&h), false)
+        } else {
+            let mut funding = sdk::empty_funding();
+            funding.payer = session.wallet.owner_address();
+            funding.amount = h.note.amount;
+            session.preview_shield_fee(
+                sdk::ShieldPreparation {
+                    token: sdk::word_address(h.note.token_address).unwrap(),
+                    outputs: vec![sdk::NoteOutput::from_note(
+                        h.note.clone(),
+                        Some(session.wallet.receiving_keys()),
+                    )
+                    .unwrap()],
+                    funding,
+                    fee: sdk::Fee::default(),
+                    deadline: 2_000_000_100,
+                },
+                false,
+            )
+        };
+        assert!(result.err().unwrap().message.contains("canonical resync"));
+        let after = serde_json::to_value(h.store.snapshot(&session.scope.key()).unwrap()).unwrap();
+        assert_eq!(before, after, "preview changed wallet state");
+    }
+}

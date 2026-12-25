@@ -2445,6 +2445,34 @@ fn compact_spend_history_recovers_change_after_reinstall_reverse_pages_and_upgra
         assert!(s.snapshot().unwrap().operations.is_empty());
     };
     check();
+    // A detected change delivery can remain unresolved after authentication
+    // fails. Missing change must not be presented as a known external payment.
+    let mut incomplete = s.store.full_snapshot(&s.scope.key()).unwrap();
+    let resolved_change = incomplete.notes.remove(&id).unwrap();
+    let unresolved_key = format!("{hash}:1:1:funds");
+    incomplete.unresolved_deliveries.insert(
+        unresolved_key.clone(),
+        UnresolvedDelivery {
+            receipt: spend.clone(),
+            key: unresolved_key.clone(),
+        },
+    );
+    let (rows, _) = incomplete.spend_index.project(&incomplete, None).unwrap();
+    assert_eq!(rows[0].returned, U256::ZERO);
+    assert!(rows[0].amounts.is_none());
+    // An unresolved delivery at another position must not hide this payment.
+    incomplete
+        .unresolved_deliveries
+        .get_mut(&unresolved_key)
+        .unwrap()
+        .key = format!("{hash}:1:2:funds");
+    let (rows, _) = incomplete.spend_index.project(&incomplete, None).unwrap();
+    assert!(rows[0].amounts.is_some());
+    incomplete.unresolved_deliveries.clear();
+    incomplete.notes.insert(id, resolved_change);
+    let (rows, _) = incomplete.spend_index.project(&incomplete, None).unwrap();
+    assert_eq!(rows[0].returned, U256::from(57));
+    assert_eq!(rows[0].amounts.as_ref().unwrap().payment, U256::from(12));
     let mut old = s.snapshot().unwrap();
     old.spend_index = SpendIndex::default();
     s.commit(old).unwrap();

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.16
+
+- Recover sends funded from public balances or a mix of public and private funds. Count sponsored transactions only once when rebuilding session history.
+- Use consistent short address previews and reuse on-chain registration checks within each export. Independent exports perform fresh checks.
+- Update all nine public crates and their exact sibling dependencies to 1.3.16. The private examples remain at 0.1.0. Protocol retains its nonoptional `syn-solidity` dependency at 1.7.3.
+
 ## 1.3.15
 
 - Batch trusted Protocol RPC synchronization, inventory reads and transaction previews while validating response identity, order and canonical deployment evidence.
